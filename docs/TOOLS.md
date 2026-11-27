@@ -625,7 +625,7 @@ A fork tool with the same name as an upstream tool replaces it and keeps every u
 
 ### `edit_draft`
 
-*Writes.* Edit an existing draft email by saving a replacement before deleting the original. Only fields you provide will be changed; others are preserved. Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.
+*Writes.* Edit an existing draft email by saving a replacement before moving the original to Trash. Only fields you provide will be changed; others are preserved. Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.
 
   - `emailId` (string, required) The ID of the draft email to edit
   - `to` (array) Updated recipient email addresses (optional, keeps existing if omitted)

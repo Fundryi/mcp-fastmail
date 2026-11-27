@@ -1369,9 +1369,10 @@ describe('attachments on send', () => {
   it('updateDraft carries existing attachments through the recreate (regression)', async () => {
     const client = makeUploadClient();
     mock.method(client, 'getIdentities', async () => [IDENTITY]);
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, TRASH_MAILBOX]);
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['d1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { d1: null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [{
@@ -1395,9 +1396,10 @@ describe('attachments on send', () => {
   it('updateDraft fetches the attachments property (the old request silently dropped them)', async () => {
     const client = makeUploadClient();
     mock.method(client, 'getIdentities', async () => [IDENTITY]);
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, TRASH_MAILBOX]);
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['d1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { d1: null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [{
