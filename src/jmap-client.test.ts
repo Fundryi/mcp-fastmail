@@ -10,6 +10,7 @@ import { FastmailAuth } from './auth.js';
 const ACCOUNT_ID = 'acct-123';
 const IDENTITY = { id: 'id-1', name: 'Test User', email: 'me@example.com', mayDelete: false };
 const DRAFTS_MAILBOX = { id: 'mb-drafts', name: 'Drafts', role: 'drafts' };
+const TRASH_MAILBOX = { id: 'mb-trash', name: 'Trash', role: 'trash' };
 
 function makeClient(): JmapClient {
   const auth = new FastmailAuth({ apiToken: 'fake-token' });
@@ -24,7 +25,7 @@ function makeClient(): JmapClient {
 
   // Default stubs — tests override as needed
   mock.method(client, 'getIdentities', async () => [IDENTITY]);
-  mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX]);
+  mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, TRASH_MAILBOX]);
 
   return client;
 }
@@ -320,8 +321,8 @@ describe('updateDraft', () => {
 
   it('returns new email ID on success', async () => {
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       // First call: Email/get to fetch existing draft
       if (req.methodCalls[0][0] === 'Email/get') {
@@ -340,7 +341,8 @@ describe('updateDraft', () => {
     assert.equal(setCall.methodCalls[0][1].destroy, undefined);
     assert.equal(setCall.methodCalls[0][1].ifInState, 'state-before');
     const cleanup = makeReq.mock.calls[2].arguments[0].methodCalls[0][1];
-    assert.deepEqual(cleanup.destroy, ['draft-1']);
+    assert.deepEqual(cleanup.update, { 'draft-1': { mailboxIds: { 'mb-trash': true } } });
+    assert.equal(cleanup.destroy, undefined);
     assert.equal(cleanup.ifInState, 'state-created');
     assert.equal(cleanup.create, undefined);
     assert.equal(makeReq.mock.calls.length, 3);
@@ -349,11 +351,16 @@ describe('updateDraft', () => {
 
   it('merges fields — preserves existing values for unspecified fields', async () => {
     mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
-        return { methodResponses: [['Email/get', { state: 'state-before', list: [EXISTING_DRAFT] }, 'getEmail']] };
+        return { methodResponses: [['Email/get', { state: 'state-before', list: [{
+          ...EXISTING_DRAFT,
+          keywords: { $draft: true, $flagged: true },
+          inReplyTo: ['<a@example.com>'],
+          references: ['<r@example.com>', '<a@example.com>'],
+        }] }, 'getEmail']] };
       }
       return { methodResponses: [['Email/set', { newState: 'state-created', created: { draft: { id: 'draft-2' } } }, 'updateDraft']] };
     });
@@ -365,6 +372,9 @@ describe('updateDraft', () => {
     const emailObj = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.draft;
     assert.deepEqual(emailObj.to, [{ email: 'bob@example.com' }]);
     assert.equal(emailObj.subject, 'Updated');
+    assert.deepEqual(emailObj.keywords, { $draft: true, $flagged: true });
+    assert.deepEqual(emailObj.inReplyTo, ['<a@example.com>']);
+    assert.deepEqual(emailObj.references, ['<r@example.com>', '<a@example.com>']);
   });
 
   it('rejects non-draft email', async () => {
@@ -398,8 +408,8 @@ describe('updateDraft', () => {
 
   it('throws on JMAP error during replacement creation', async () => {
     mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [EXISTING_DRAFT] }, 'getEmail']] };
@@ -429,8 +439,8 @@ describe('updateDraft', () => {
       bodyValues: { '1': { value: 'Plain only' } },
     };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [aliasedDraft] }, 'getEmail']] };
@@ -453,8 +463,8 @@ describe('updateDraft', () => {
       bodyValues: { '1': { value: 'The text' }, '2': { value: '<p>The html</p>' } },
     };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [dualDraft] }, 'getEmail']] };
@@ -479,8 +489,8 @@ describe('updateDraft', () => {
       bodyValues: { '1': { value: 'The text' }, '2': { value: '<p>The html</p>' } },
     };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [dualDraft] }, 'getEmail']] };
@@ -508,9 +518,11 @@ describe('updateDraft failure safety', () => {
     cleanupError?: string;
     cleanupMethodError?: string;
     cleanupThrows?: boolean;
-    missingDestroyed?: boolean;
+    missingUpdated?: boolean;
+    noTrash?: boolean;
   } = {}) {
     const client = makeClient();
+    if (options.noTrash) mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX]);
     const stored = new Set(['draft-1']);
     const requests: any[] = [];
     mock.method(client, 'makeRequest', async (req: any) => {
@@ -532,15 +544,15 @@ describe('updateDraft failure safety', () => {
         }
         if (!options.missingNewState) result.newState = 'state-created';
       }
-      if (args.destroy) {
+      if (args.update) {
         if (options.cleanupThrows) throw new Error('Cleanup connection lost');
         if (options.cleanupMethodError) {
           return { methodResponses: [['error', { type: options.cleanupMethodError }, tag]] };
         }
-        if (options.cleanupError) result.notDestroyed = { 'draft-1': { type: options.cleanupError } };
-        else if (!options.missingDestroyed) {
-          for (const id of args.destroy) stored.delete(id);
-          result.destroyed = args.destroy;
+        if (options.cleanupError) result.notUpdated = { 'draft-1': { type: options.cleanupError } };
+        else if (!options.missingUpdated) {
+          for (const id of Object.keys(args.update)) stored.delete(id);
+          result.updated = Object.fromEntries(Object.keys(args.update).map(id => [id, null]));
         }
       }
       return { methodResponses: [[method, result, tag]] };
@@ -553,16 +565,17 @@ describe('updateDraft failure safety', () => {
       const { client, stored, requests } = scenario({ createError });
       await assert.rejects(client.updateDraft('draft-1', { subject: 'Edited' }), new RegExp(createError));
       assert.deepEqual([...stored], ['draft-1']);
-      assert.ok(requests.every(r => !r.methodCalls[0][1].destroy));
+      assert.ok(requests.every(r => !r.methodCalls[0][1].destroy && !r.methodCalls[0][1].update));
     });
   }
 
-  for (const options of [{ createThrows: true }, { missingId: true }, { missingReadState: true }]) {
+  for (const options of [{ createThrows: true }, { missingId: true }, { missingReadState: true }, { noTrash: true }]) {
     it(`never deletes the original on an unconfirmed creation: ${JSON.stringify(options)}`, async () => {
       const { client, stored, requests } = scenario(options);
-      await assert.rejects(client.updateDraft('draft-1', { subject: 'Edited' }));
+      await assert.rejects(client.updateDraft('draft-1', { subject: 'Edited' }), 'createThrows' in options || 'missingId' in options ? /outcome unknown.*Check the drafts before retrying/ : /./);
       assert.deepEqual([...stored], ['draft-1']);
-      assert.ok(requests.every(r => !r.methodCalls[0][1].destroy));
+      assert.ok(requests.every(r => !r.methodCalls[0][1].destroy && !r.methodCalls[0][1].update));
+      if ('noTrash' in options) assert.ok(requests.every(r => !r.methodCalls[0][1].create));
     });
   }
 
@@ -571,7 +584,7 @@ describe('updateDraft failure safety', () => {
     { cleanupError: 'forbidden' },
     { cleanupMethodError: 'stateMismatch' },
     { cleanupThrows: true },
-    { missingDestroyed: true },
+    { missingUpdated: true },
   ]) {
     it(`reports the saved replacement and does not retry unsafe cleanup: ${JSON.stringify(options)}`, async () => {
       const { client, stored, requests } = scenario(options);
@@ -582,7 +595,7 @@ describe('updateDraft failure safety', () => {
         return true;
       });
       assert.deepEqual([...stored], ['draft-1', 'draft-2']);
-      const cleanup = requests.filter(r => r.methodCalls[0][1].destroy);
+      const cleanup = requests.filter(r => r.methodCalls[0][1].update);
       assert.equal(cleanup.length, options.missingNewState ? 0 : 1);
       if (cleanup.length) assert.equal(cleanup[0].methodCalls[0][1].ifInState, 'state-created');
     });
@@ -632,6 +645,16 @@ describe('sendDraft', () => {
     assert.equal(rcptTo.length, 2);
     assert.deepEqual(rcptTo[0], { email: 'bob@example.com' });
     assert.deepEqual(rcptTo[1], { email: 'cc@example.com' });
+  });
+
+  it('refuses a draft that sits in Trash', async () => {
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, SENT_MAILBOX, TRASH_MAILBOX]);
+    const makeReq = mock.method(client, 'makeRequest', async () => ({
+      methodResponses: [['Email/get', { list: [{ ...SENDABLE_DRAFT, mailboxIds: { 'mb-trash': true } }] }, 'getEmail']],
+    }));
+
+    await assert.rejects(() => client.sendDraft('draft-1'), /in Trash; restore it to Drafts before sending/);
+    assert.equal(makeReq.mock.calls.length, 1);
   });
 
   it('rejects non-draft email', async () => {
@@ -1179,8 +1202,8 @@ describe('updateDraft replyTo', () => {
     };
 
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [existingWithReplyTo] }, 'getEmail']] };
@@ -1201,8 +1224,8 @@ describe('updateDraft replyTo', () => {
     };
 
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [existingWithReplyTo] }, 'getEmail']] };
@@ -1294,8 +1317,8 @@ describe('updateDraft wildcard identity', () => {
   it('uses concrete from address when updating with wildcard identity', async () => {
     const existingWild = { ...EXISTING_DRAFT, from: [{ email: 'old@example.com' }] };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [existingWild] }, 'getEmail']] };
@@ -1312,8 +1335,8 @@ describe('updateDraft wildcard identity', () => {
   it('preserves concrete from when updating without changing from', async () => {
     const existingWild = { ...EXISTING_DRAFT, from: [{ email: 'work@example.com' }] };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
-      if (req.methodCalls[0][1].destroy) {
-        return { methodResponses: [['Email/set', { destroyed: ['draft-1'] }, 'removeOriginalDraft']] };
+      if (req.methodCalls[0][1].update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
       }
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { state: 'state-before', list: [existingWild] }, 'getEmail']] };

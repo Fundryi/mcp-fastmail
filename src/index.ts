@@ -566,7 +566,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'edit_draft',
-        description: 'Edit an existing draft email by saving a replacement before deleting the original. Only fields you provide will be changed; others are preserved. Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.',
+        description: 'Edit an existing draft email by saving a replacement before moving the original to Trash. Only fields you provide will be changed; others are preserved. Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1903,7 +1903,7 @@ const callToolHandler = async (request: CallToolRequest) => {
           content: [
             {
               type: 'text',
-              text: `Draft updated successfully. New Email ID: ${newEmailId} (old draft ${emailId} was replaced)`,
+              text: `Draft updated successfully. New Email ID: ${newEmailId} (old draft ${emailId} was moved to Trash)`,
             },
           ],
         };

@@ -837,7 +837,7 @@ export class JmapClient {
         ['Email/get', {
           accountId: session.accountId,
           ids: [emailId],
-          properties: ['id', 'subject', 'from', 'to', 'cc', 'bcc', 'replyTo', 'textBody', 'htmlBody', 'bodyValues', 'mailboxIds', 'keywords', 'attachments'],
+          properties: ['id', 'subject', 'from', 'to', 'cc', 'bcc', 'replyTo', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues', 'mailboxIds', 'keywords', 'attachments'],
           bodyProperties: ['partId', 'blobId', 'type', 'size', 'name', 'disposition', 'cid'],
           fetchTextBodyValues: true,
           fetchHTMLBodyValues: true,
@@ -858,6 +858,10 @@ export class JmapClient {
     }
     if (typeof existingResult.state !== 'string' || !existingResult.state) {
       throw new Error('Draft update requires the Email/get state; original draft was not changed');
+    }
+    const trashMailbox = this.findMailboxByRoleOrName(await this.getMailboxes(), 'trash');
+    if (!trashMailbox) {
+      throw new Error('Could not find Trash mailbox; original draft was not changed');
     }
 
     // Resolve identity
@@ -916,13 +920,15 @@ export class JmapClient {
 
     const emailObject: any = {
       mailboxIds: existingEmail.mailboxIds,
-      keywords: { $draft: true },
+      keywords: { ...existingEmail.keywords, $draft: true },
       from: [{ name: selectedIdentity.name, email: updates.from || existingEmail.from?.[0]?.email || selectedIdentity.email }],
       to: mergedTo,
       cc: mergedCc,
       bcc: mergedBcc,
       subject: mergedSubject,
       ...(mergedReplyTo?.length && { replyTo: mergedReplyTo }),
+      ...(existingEmail.inReplyTo?.length && { inReplyTo: existingEmail.inReplyTo }),
+      ...(existingEmail.references?.length && { references: existingEmail.references }),
     };
 
     if (textBodyValue) emailObject.textBody = [{ partId: 'text', type: 'text/plain' }];
@@ -965,7 +971,19 @@ export class JmapClient {
       ]
     };
 
-    const response = await this.makeRequest(request);
+    const outcomeUnknown = (reason: string) => new Error(
+      `Draft update outcome unknown: the replacement may have been saved, original draft '${emailId}' was not deleted. ` +
+      `Check the drafts before retrying. ${reason}`,
+    );
+    let response: JmapResponse;
+    try {
+      response = await this.makeRequest(request);
+    } catch (error) {
+      throw outcomeUnknown(error instanceof Error ? error.message : String(error));
+    }
+    if (!response?.methodResponses?.length) {
+      throw outcomeUnknown('The server returned no method response.');
+    }
     const result = this.getMethodResult(response, 0);
 
     if (result.notCreated?.draft) {
@@ -975,7 +993,7 @@ export class JmapClient {
 
     const newEmailId = result.created?.draft?.id;
     if (typeof newEmailId !== 'string' || !newEmailId || newEmailId === emailId) {
-      throw new Error('Draft update returned no valid replacement email ID; original draft was not deleted');
+      throw outcomeUnknown('Draft update returned no valid replacement email ID.');
     }
 
     // The create response's state includes our new draft. If anything changes
@@ -991,21 +1009,21 @@ export class JmapClient {
           ['Email/set', {
             accountId: session.accountId,
             ifInState: result.newState,
-            destroy: [emailId],
-          }, 'removeOriginalDraft'],
+            update: { [emailId]: { mailboxIds: { [trashMailbox.id]: true } } },
+          }, 'trashOriginalDraft'],
         ],
       });
       const cleanup = this.getMethodResult(cleanupResponse, 0);
-      if (cleanup.notDestroyed?.[emailId]) {
-        throw new Error(`Original draft deletion failed: ${cleanup.notDestroyed[emailId].type}`);
+      if (cleanup.notUpdated?.[emailId]) {
+        throw new Error(`Moving the original draft to Trash failed: ${cleanup.notUpdated[emailId].type}`);
       }
-      if (!Array.isArray(cleanup.destroyed) || !cleanup.destroyed.includes(emailId)) {
-        throw new Error('Original draft deletion was not acknowledged');
+      if (!cleanup.updated || !Object.prototype.hasOwnProperty.call(cleanup.updated, emailId)) {
+        throw new Error('Moving the original draft to Trash was not acknowledged');
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(
-        `Updated draft saved as '${newEmailId}', but deletion of original draft '${emailId}' was not confirmed. ` +
+        `Updated draft saved as '${newEmailId}', but moving original draft '${emailId}' to Trash was not confirmed. ` +
         `Do not repeat the edit automatically; inspect these draft IDs before retrying cleanup. ${reason}`,
       );
     }
@@ -1023,7 +1041,7 @@ export class JmapClient {
         ['Email/get', {
           accountId: session.accountId,
           ids: [emailId],
-          properties: ['id', 'from', 'to', 'cc', 'bcc', 'replyTo', 'keywords'],
+          properties: ['id', 'from', 'to', 'cc', 'bcc', 'replyTo', 'keywords', 'mailboxIds'],
         }, 'getEmail']
       ]
     };
@@ -1036,6 +1054,12 @@ export class JmapClient {
 
     if (!email.keywords?.$draft) {
       throw new Error('Cannot send a non-draft email');
+    }
+
+    const mailboxes = await this.getMailboxes();
+    const trashMailbox = this.findMailboxByRoleOrName(mailboxes, 'trash');
+    if (trashMailbox && email.mailboxIds?.[trashMailbox.id]) {
+      throw new Error(`Draft '${emailId}' is in Trash; restore it to Drafts before sending`);
     }
 
     // Collect all recipients for the envelope
@@ -1062,7 +1086,6 @@ export class JmapClient {
     }
 
     // Find the Sent mailbox
-    const mailboxes = await this.getMailboxes();
     const sentMailbox = this.findMailboxByRoleOrName(mailboxes, 'sent', 'sent');
     if (!sentMailbox) {
       throw new Error('Could not find Sent mailbox');
