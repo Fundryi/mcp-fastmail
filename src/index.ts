@@ -2630,17 +2630,10 @@ const callToolHandler = async (request: CallToolRequest) => {
         const client = initializeClient();
         const session = await client.getSession();
 
-        // Calendar tools run on CalDAV, not JMAP. So calendar is available if
-        // EITHER the JMAP calendar capability is present OR CalDAV credentials
-        // are configured (FASTMAIL_CALDAV_USERNAME / FASTMAIL_CALDAV_PASSWORD).
-        const jmapCalendar = !!session.capabilities['urn:ietf:params:jmap:calendars'];
-        const caldavConfigured = initializeCalDAVClient() !== null;
-        const calendarAvailable = jmapCalendar || caldavConfigured;
-        const calendarNote = jmapCalendar
-          ? 'Calendar is available (JMAP)'
-          : caldavConfigured
-            ? 'Calendar is available via CalDAV'
-            : 'Calendar access not available - set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD, or enable calendar scope in Fastmail account settings';
+        const calendarAvailable = initializeCalDAVClient() !== null;
+        const calendarNote = calendarAvailable
+          ? 'Calendar is available via CalDAV'
+          : 'Calendar access not available - set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD (an app password). API tokens have no calendar scope.';
 
         const availability = {
           email: {
@@ -2680,11 +2673,7 @@ const callToolHandler = async (request: CallToolRequest) => {
             note: calendarNote,
             enablementGuide: calendarAvailable ? null : {
               steps: [
-                'Option A (CalDAV): set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD (app password) — calendar tools run over CalDAV',
-                'Option B (JMAP scope): 1. Log into Fastmail web interface',
-                '2. Go to Settings → Privacy & Security → Connected Apps & API tokens',
-                '3. Check if calendar scope is enabled for your API token',
-                '4. If not available, you may need to upgrade your Fastmail plan or contact support'
+                'Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD (app password) — calendar tools run over CalDAV'
               ],
               documentation: 'https://www.fastmail.com/help/technical/jmap-api.html'
             }
