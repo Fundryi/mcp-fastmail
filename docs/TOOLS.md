@@ -889,7 +889,7 @@ A fork tool with the same name as an upstream tool replaces the upstream definit
 
 ### `validate_sieve`
 
-*Read-only.* Validate Sieve content and return { valid, error }. Uploads a temporary blob for RFC validation, without creating or activating a script. Refuses unavailable capabilities with the likely missing API token scope.
+*Writes.* Validate Sieve content and return { valid, error }. Uploads a temporary blob for RFC validation, without creating or activating a script. Refuses unavailable capabilities with the likely missing API token scope.
 
   - `content` (string, required)
 

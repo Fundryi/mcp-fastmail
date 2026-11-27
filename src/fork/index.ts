@@ -62,10 +62,7 @@ export async function runForkTool(name: string, args: unknown, client: JmapClien
   } catch (e) {
     // A refusal or a server error is a tool result, not a protocol error. Some
     // hosts drop the body of a protocol error and show only "Tool execution failed".
-    if (e instanceof RefusedError || e instanceof JmapError) {
-      const mapped = toMcpError(e);
-      return { ...text({ error: e.message, ...((mapped as any).data ?? {}) }), isError: true };
-    }
+    if (e instanceof RefusedError || e instanceof JmapError) return toToolError(e);
     throw toMcpError(e);
   }
 }
@@ -101,7 +98,14 @@ export function toToolError(e: unknown) {
   }
   const data = mapped.data && typeof mapped.data === 'object' ? mapped.data : {};
   // Redact before JSON: the Bearer pattern would eat the closing quote.
-  return { ...text({ error: redactBearerTokens(mapped.message), ...data }), isError: true };
+  return { ...text(redactStrings(JSON.parse(JSON.stringify({ error: mapped.message, ...data })))), isError: true };
+}
+
+function redactStrings(value: unknown): any {
+  if (typeof value === 'string') return redactBearerTokens(value);
+  if (Array.isArray(value)) return value.map(redactStrings);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [redactBearerTokens(k), redactStrings(v)]));
+  return value;
 }
 
 /**
