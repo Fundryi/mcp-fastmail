@@ -15,10 +15,11 @@
     "test": "tsx --test src/*.test.ts src/fork/*.test.ts",
     "scan:secrets": "node scripts/scan-secrets.mjs --all",
     "docs:tools": "node scripts/gen-tool-docs.mjs",
+    "docs:check": "node scripts/gen-tool-docs.mjs --check",
     "check:upstream": "node scripts/check-upstream.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "keywords": [
     "mcp",
@@ -35,7 +36,7 @@
     "tsdav": "^2.5.1"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

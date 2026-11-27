@@ -13,27 +13,27 @@ details live in CLAUDE.local.md, which is gitignored.
 
 ## What this is
 
-A private fork of [MadLlama25/fastmail-mcp](https://github.com/MadLlama25/fastmail-mcp),
+An independent merge fork of [MadLlama25/fastmail-mcp](https://github.com/MadLlama25/fastmail-mcp),
 an unofficial MCP server for Fastmail over JMAP, CalDAV and WebDAV. It is not a
-GitHub fork: it is an independent repo with upstream's history underneath, so it
-can stay private and still merge upstream cleanly.
+GitHub fork: it is a repo of its own with upstream's history underneath, so it
+merges upstream cleanly.
 
 - `origin` is our repo. Push here.
 - `upstream` is read only. Never push to it.
 
-## Docs, and keeping them true
+## Repository policy
 
-- README.md is ours. Upstream's README lives verbatim in docs/UPSTREAM-README.md;
-  on a merge, diff upstream's new README against that file and carry over
-  what matters, then refresh the copy.
-- docs/TOOLS.md is generated. After any tool or description change run
-  `npm run docs:tools` and commit the result. Never edit it by hand.
-- llms.txt indexes what an agent should read. Add a line when a doc file is
-  added or moved.
-- A number in a doc (tool counts, test counts) goes stale. Check it against
-  the code before you repeat it.
+Public repo, merge fork. `origin` is ours; `upstream` is read only (see What
+this is). Releases and tags come from upstream only (see CI).
 
-## Upstream merges
+Owner of each file: **vendor** files come from upstream unchanged; **ours**
+are files upstream does not have (`src/fork/`, `skills/`, `llms.txt`,
+`AGENTS.md`, `CLAUDE.md`, `docs/TOOLS.md`, `docs/REMOTE-FILES.md`,
+`docs/UPSTREAM-README.md`, `.env.example`, `.mcp.json.example`,
+`scripts/check-upstream.mjs`, `scripts/gen-tool-docs.mjs`); **mixed** are
+vendor files we edited, listed in `FORK_TOUCHED`.
+
+### Upstream merges
 
 `npm run check:upstream` fetches upstream and writes UPSTREAM-UPDATE.md when
 there are new commits. VS Code runs it on folder open.
@@ -43,10 +43,9 @@ where possible, so a merge stays a merge and not a rewrite. When you do edit an
 upstream file, add it to `FORK_TOUCHED` in `scripts/check-upstream.mjs` so the
 next merge flags it.
 
-## Secrets
+## Secrets and placeholders
 
-Treat this repo as if it could go public tomorrow. It will not, but that is the
-bar.
+This repo is public: everything committed is published.
 
 - Credentials live in `.env` (gitignored). `.env.example` documents the names
   and never holds a value.
@@ -61,14 +60,32 @@ bar.
   A personal denylist goes in `.secret-scan-local.txt` (gitignored); copy
   `.secret-scan-local.txt.example` to start one.
   `git config core.hooksPath .githooks` makes the same scan run on every commit.
-- Before a repo goes public, grep the whole history, not only the tree:
+- A leak can sit in history, not only the tree. Grep the whole history:
   `git log --all -p | grep -i <term>`. A leak found there needs
   `git filter-repo --replace-text <file> --refs <upstream-tip>..main`, limited
   to our own commits so upstream's hashes stay and merges keep working, then a
   push with `--force-with-lease`, then delete every remote branch that still
   points at the old history.
 
-## Safe writes
+## Safety rules
+
+What the server refuses and how writes are gated:
+
+- `FASTMAIL_READ_ONLY=1` makes every write-classified tool refuse with
+  `{ readOnly }`, its `dryRun` preview and `download_attachment` included. The
+  tool list stays the same; `readOnlyHint` marks each local tool, and
+  `official_*` tools keep Fastmail's annotations.
+- The six email bulk tools preview with `dryRun: true` (count and up to 200
+  ids, no `operationId`); `maxEmails` (default 1000) applies to previews too.
+  Above `FASTMAIL_BULK_CONFIRM_THRESHOLD` (default 100) a real run needs
+  `confirm: true`. A real run returns an `operationId`; `undo_operation`
+  restores that snapshot; with `FASTMAIL_AUDIT_LOG` set it is also appended
+  to that file. `bulk_update_mailboxes` previews, with no threshold or undo.
+- `empty_mailbox`, `delete_mailbox`, `merge_mailbox`, a Sieve overwrite or
+  activation, and a one-click `unsubscribe` refuse until `confirm: true`.
+- Contact and calendar deletes have no confirm gate (upstream behaviour).
+
+### Safe writes
 
 A tool must never change more than the caller asked for, and never hide how
 much it destroys.
@@ -81,30 +98,30 @@ much it destroys.
   query, an explicit confirm for a named target whose cost is hidden, nothing
   for an ordinary single write.
 
-## No permanent delete
+### No permanent delete
 
 Move to Trash, never destroy. Trash can be undone; a JMAP `destroy` cannot.
 Any tool that would permanently remove mail, a calendar event or a file needs a
 deliberate decision, not a default.
 
-## Tests
+## The API
 
-`npm test` runs the node test runner over `src/*.test.ts`. Those tests mock the
-transport, so they prove the shape of a call and nothing more. A green suite is
-not evidence a tool works against Fastmail.
+Fastmail publishes no API changelog. For token scopes and which protocols are
+open, read https://www.fastmail.com/dev/. For new features, read the blog
+feed https://www.fastmail.com/blog/feed.xml.
 
-Anything that touches the network needs a live smoke run against a real account
-before it is called done. Say plainly which of the two actually happened.
+## Always the latest version
 
-On Windows, 3 upstream tests always fail with `EPERM ... syscall: 'symlink'`
-(`safeWritePath (symlink escapes)` twice and `validateReadPath` once, in
-`src/jmap-client.test.ts`). Creating a symlink needs Developer Mode or an
-elevated shell. They pass on Linux and in CI. Everything else must be green.
-
-## House style
-
-TypeScript, npm, Node 22+ (CI runs 22, 24 and 26). `npm ci`, `npm run build`, `npm test`,
-`npm run scan:secrets`. Match upstream's conventions in files we add.
+- Runtime: Node on the current LTS, checked on the day at
+  https://nodejs.org/dist/index.json. Today that is Node 26: `engines.node`
+  `>=26`, `@types/node` on the same major, CI on 26 only. This floor is ours;
+  upstream keeps an older floor and matrix, so a merge must not pull ours
+  back down.
+- Every dependency on its latest release, checked on the day with
+  `npm outdated`.
+- Exception: `.github/workflows/build-dxt.yml` keeps upstream's Node 22. The
+  workflow is disabled in this fork, and leaving the vendor file untouched
+  keeps merges clean.
 
 ## MCP protocol and SDK
 
@@ -120,10 +137,11 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
 - `serveStdio(buildServer)` may build more than one server per process (a
   probe it throws away, then the real one). Keep state at module level, never
   on the server object.
-- Every tool error leaves through `toToolError` in `src/fork/index.ts`: an
-  `isError` result with a JSON body, redacted. Only an unknown tool name is a
-  protocol error (-32602). A tool throws; it does not build its own error
-  result.
+- Tool errors become `isError` results with a JSON body. The outer handler
+  maps thrown errors through `toToolError` in `src/fork/index.ts`, redacted;
+  fork refusals and `JmapError` currently return straight from `runForkTool`
+  without redaction. Only an unknown tool name is a protocol error (-32602).
+  A tool throws; it does not build its own error result.
 - A fork tool's `write` flag drives `FASTMAIL_READ_ONLY` and the
   `readOnlyHint` annotation. An upstream write tool goes in `UPSTREAM_WRITE`.
   A wrong flag tells hosts a write is safe.
@@ -136,14 +154,72 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
   published to every client, so it holds public-safe method only; account
   facts stay in the owner's private skill copy outside the repo. A skill that
   fails to load is skipped with a stderr line; the tools keep working.
+- The connect instructions live in `src/fork/instructions.ts` and stay under
+  4000 characters (Claude Code cuts at 4096); a test enforces it. They are an
+  orientation, never a tool catalog; recipes go in the skill.
 
-## Fastmail API changes
+## Code rules
 
-Fastmail publishes no API changelog. For token scopes and which protocols are
-open, read https://www.fastmail.com/dev/. For new features, read the blog
-feed https://www.fastmail.com/blog/feed.xml.
+- Fork tools live in `src/fork/`, one file per area, registered through
+  `src/fork/index.ts`. Upstream tools stay in `src/index.ts`.
+- A fork tool's `write` flag is its read-only annotation (see MCP protocol and
+  SDK). Arguments are coerced by schema type in `coerceArgs`; a tool validates
+  what it reads and throws `RefusedError` with structured detail.
+- No code comments, except a one-line guard where removing it would break
+  something critical. Names, types and tests carry the meaning.
+- After a change to a tool name, description or schema: `npm run build`, then
+  `npm run docs:tools`.
 
-## GitHub Actions in this fork
+## Tests
+
+`npm test` runs the node test runner over `src/*.test.ts` and
+`src/fork/*.test.ts`. Those tests mock the transport, so they prove the shape
+of a call and nothing more. A green suite is not evidence a tool works against
+Fastmail. Extend the test file of the area you change; the agent-text guards
+live in `src/fork/index.test.ts`.
+
+Anything that touches the network needs a live smoke run against a real account
+before it is called done. Say plainly which of the two actually happened.
+
+On Windows without symlink rights, 3 upstream tests fail with
+`EPERM ... syscall: 'symlink'`: `safeWritePath (symlink escapes)` twice in
+`src/jmap-client.test.ts` and `validateReadPath` once in
+`src/jmap-client-extra.test.ts`. Creating a symlink needs Developer Mode or an
+elevated shell. They pass on Linux and in CI. Everything else must be green.
+
+## Agent texts are part of every change
+
+Every change runs the mcp-blueprint change workflow.
+
+| Text | Path | Kind | Owner | Guarded by |
+|---|---|---|---|---|
+| Tool definitions, annotations | `src/fork/*.ts`, `src/index.ts` | hand-written | ours, mixed | domain tests, `src/fork/index.test.ts` |
+| Error bodies and hints | `src/fork/index.ts` (`toToolError`), `src/fork/core.ts`, handlers | hand-written | ours, mixed | `src/fork/index.test.ts`, domain tests |
+| Connect instructions | `src/fork/instructions.ts` | hand-written | ours | name guard, budget, keyword smoke check |
+| Served skill | `skills/fastmail-mcp/` | hand-written | ours | name guard, source-tree skill served, keyword smoke check |
+| Runtime catalog | `check_function_availability`, `get_session` (`src/index.ts`, `src/fork/account.ts`) | runtime | mixed | domain tests |
+| Optional passthrough tools | `src/fork/official.ts` (`official_*`, from Fastmail's MCP) | runtime | ours | `src/fork/official.test.ts` |
+| Tool reference | `docs/TOOLS.md` | generated by `scripts/gen-tool-docs.mjs` | ours | `npm run docs:check`, name guard |
+| Agent index | `llms.txt` | hand-written | ours | name guard |
+| README, docs | `README.md`, `docs/REMOTE-FILES.md`, `docs/UPSTREAM-README.md` (vendor copy) | hand-written | mixed, ours | name guard |
+| Settings and config samples | `.env.example`, `.mcp.json.example` | hand-written | ours | secret scan |
+| Package metadata | `package.json`, `manifest.json`, `.dxtignore` | hand-written | mixed, vendor | packaging-exclusion check in the skill test |
+| Rules | `AGENTS.md`, `CLAUDE.md` stub, `CONTRIBUTING.md` (vendor, human setup) | hand-written | ours, vendor | none |
+| Outside the repo | the owner's private Fastmail skill, KB project notes, the harness MCP entry | hand-written | owner | none |
+
+- README.md is ours. Upstream's README lives verbatim in docs/UPSTREAM-README.md;
+  on a merge, diff upstream's new README against that file and carry over
+  what matters, then refresh the copy.
+- docs/TOOLS.md is generated. After any tool or description change run
+  `npm run docs:tools` and commit the result. Never edit it by hand.
+  After `npm run build`, `npm run docs:check` fails when the rendered default
+  catalog differs from `docs/TOOLS.md`.
+- llms.txt indexes what an agent should read. Add a line when a doc file is
+  added or moved.
+- A number in a doc (tool counts, test counts) goes stale. Check it against
+  the code before you repeat it.
+
+## CI
 
 Upstream ships release automation. In our repo it cut a `v1.13.4` tag and a
 release at the wrong commit, which then fought with upstream's real tag on
@@ -151,9 +227,24 @@ every pull. **Build and Release DXT** and **Create Tag** are disabled on
 GitHub, as a switch rather than a file edit, so upstream merges stay clean.
 `test`, `Secret & PII scan` and `npx smoke` stay on.
 
+- `test` (`.github/workflows/test.yml`): on Node 26, `npm ci`, `npm run build`,
+  `npm test`, then `npm run docs:check`.
+- `npx smoke` packs the repo with `npm pack` and runs the CLI from the
+  tarball on Node 26. `Secret & PII scan` runs the scanner on pushes and pull
+  requests to main.
+- The local gate is the same: `npm ci && npm run build && npm test &&
+  npm run docs:check && npm run scan:secrets`.
+
 Tags come from `upstream` only. Never run `git fetch --prune-tags` against
 `origin`: origin holds no tags, so it deletes every upstream tag you have.
 Restore with `git fetch upstream --tags`.
+
+## House style
+
+TypeScript, npm, Node 26. `npm ci`, `npm run build`, `npm test`,
+`npm run docs:check`, `npm run scan:secrets`. Match upstream's conventions in
+files we add. After a build, reconnect the local MCP entry; an open session
+keeps the old tool list and skill.
 
 ## Shared knowledge base
 

@@ -8,7 +8,7 @@ Two ways an agent meets this project: through the tools (the server sends instru
 
 - [Skill](skills/fastmail-mcp/SKILL.md): which tool fits which task, how to keep results small, dry run then confirm, recipes, a checklist after creating folders.
 - [Server instructions](src/fork/instructions.ts): the short form every MCP client receives on connect.
-- [Tool reference](docs/TOOLS.md): every tool with every parameter, generated from the server.
+- [Tool reference](docs/TOOLS.md): every default tool with its top-level parameters, generated from the server. Nested schemas and `official_*` tools are not in it.
 - [Environment variables](.env.example): every setting, documented, no values.
 - [Remote files](docs/REMOTE-FILES.md): attachments when the server runs on another machine (MCPHub): base64 content, download base64, the helper script.
 
@@ -22,10 +22,11 @@ Two ways an agent meets this project: through the tools (the server sends instru
 
 ## Facts that save a round trip
 
-- Every user folder sits under Inbox. Paths without the Inbox prefix are accepted.
+- User folders usually sit under Inbox. Most path arguments also try the Inbox prefix; list_unread_across needs the full path or an id.
 - A plain API token has mail, submission, contacts and masked email. No sieve, quota or vacation responder; those tools refuse and name the capability.
-- Mailbox writes accept name, parentId, isSubscribed and sortOrder. Colour and the identity link are web-app only.
-- Errors come back as tool results with isError and a JSON body: the JMAP error type, needsConfirm, count and threshold, readOnly, or capability. Only an unknown tool name is a protocol error (-32602).
-- Every tool carries readOnlyHint. docs/TOOLS.md marks each one Read-only or Writes.
+- Mailbox writes take name, parentId, isSubscribed, sortOrder and raw extra. Fastmail rejects colour and the identity link from an API token; set them in the web app.
+- Errors come back as tool results with isError and a JSON body: optionally the JMAP error, needsConfirm, count and threshold, readOnly, capability or official. Only an unknown tool name is a protocol error (-32602).
+- Every local tool carries readOnlyHint; official_* tools keep Fastmail's own annotations. docs/TOOLS.md marks each local tool Read-only or Writes. The tool list is the same in read-only mode; writes refuse.
+- Results without bodies: the *_metadata tools (list_emails_metadata, search_emails_metadata, advanced_search_metadata, get_email_metadata, get_thread_metadata).
 - First calls: list_mailboxes with properties ["id","name","parentId","role","totalEmails","unreadEmails"], then check_function_availability for contacts, calendars and files.
 - Protocol: MCP 2026-07-28 (stateless) and the older revisions 2024-10-07 to 2025-11-25, all over stdio. MCP TypeScript SDK v2.

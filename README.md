@@ -1,6 +1,6 @@
 # Fastmail MCP
 
-An unofficial [MCP](https://modelcontextprotocol.io) server for Fastmail. It gives an AI assistant your mail, folders, contacts, calendars and files over JMAP, CalDAV and WebDAV, with a safety net under every write.
+An unofficial [MCP](https://modelcontextprotocol.io) server for Fastmail. It gives an AI assistant your mail, folders, contacts, calendars and files over JMAP, CalDAV and WebDAV, with a dry run, confirm gate or Trash under the risky writes.
 
 Built on [MadLlama25/fastmail-mcp](https://github.com/MadLlama25/fastmail-mcp) by Jeremy Gill, MIT. Upstream's 52 tools are all here; 15 of them are re-implemented under the same names with more arguments and a safety net, and 39 are new. On top: an agent skill, and instructions the server sends to every client on connect. Upstream's original README is kept in full at [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
 
@@ -67,21 +67,21 @@ Fastmail's own MCP is the only one that reaches Notes and the company directory.
 
 ## Quick start
 
-Needs Node.js 22 or newer and a Fastmail API token. Create the token at Fastmail, Settings, Privacy & Security, Integrations, API tokens. Give it the scopes you plan to use: Email, Email submission, Contacts, Masked Email.
+Needs Node.js 26 or newer and a Fastmail API token. Create the token at Fastmail, Settings, Privacy & Security, Integrations, API tokens. Give it the scopes you plan to use: Email, Email submission, Contacts, Masked Email.
 
 ```bash
 git clone https://github.com/Fundryi/mcp-fastmail.git && cd mcp-fastmail
 npm ci
 npm run build
 cp .env.example .env    # then put your token in FASTMAIL_API_TOKEN
-node dist/index.js
+node --env-file=.env dist/index.js
 ```
 
 Register the server in your MCP client as a stdio command, `node /path/to/fastmail-mcp/dist/index.js`, with the variables from `.env` in its environment. The client's own tool prefix goes in front of every tool name.
 
 The server speaks MCP 2026-07-28, the stateless revision, and every older revision from 2024-10-07 to 2025-11-25. The same command serves both; the client's first message picks the revision. It is built on the MCP TypeScript SDK v2 (`@modelcontextprotocol/server`).
 
-For Claude Desktop, `npx @anthropic-ai/dxt pack` after the build produces a `.dxt` file you can drag into the app. It asks for the token and the optional CalDAV and WebDAV settings.
+For Claude Desktop, `npx @anthropic-ai/dxt pack` after the build produces a `.dxt` file you can drag into the app. It asks for the token and the optional CalDAV and WebDAV settings. The host must launch it with Node 26 or newer.
 
 ### Running it on another machine
 
@@ -106,21 +106,21 @@ Every variable is documented in [.env.example](.env.example). The short version:
 
 A tool never changes more than the caller asked for, and never hides how much it destroys.
 
-- **Dry run, then confirm.** Every bulk tool takes `dryRun: true` and answers with the count and a sample of ids. Above the confirm threshold the real run needs `confirm: true`.
-- **Undo.** Every bulk call returns an `operationId`. `undo_operation` puts the previous folders and keywords back. `list_operations` shows the last 50 of the process.
-- **Echo what was stored.** Writes re-fetch and return the object as the server has it, not as it was sent.
-- **Trash, not destroy.** `delete_email` and `bulk_delete` move to Trash. The only permanent destroys are `empty_mailbox` (Trash or Junk only) and `delete_mailbox`, and both need `confirm: true` and say so.
-- **Structured refusals.** A refused or failed call comes back as a tool result with `isError: true` and a JSON body: the JMAP error type, or `needsConfirm`, `count` and `threshold`, `readOnly`, or the missing `capability`. The model sees it and can fix its call. Only an unknown tool name is a protocol error. Nothing is swallowed, and tokens are redacted.
-- **Read-only labels.** Every tool carries the `readOnlyHint` annotation, from the same flag that `FASTMAIL_READ_ONLY` uses. A host can ask before each write and let reads through.
+- **Dry run, then confirm.** The six bulk email tools take `dryRun: true` and answer with the count and up to 200 ids. Above the confirm threshold the real run needs `confirm: true`. `bulk_update_mailboxes` previews the folders it would change; it has no threshold and no undo.
+- **Undo.** Every real bulk run returns an `operationId`; a dry run returns none. `undo_operation` puts the previous folders and keywords back, overwriting later changes to them. `list_operations` shows the last 50 of the process.
+- **Echo what was stored.** Most fork writes re-fetch and return the object as the server has it, not as it was sent. Some upstream writes return only an acknowledgement; their tool descriptions say which.
+- **Trash, not destroy.** `delete_email` and `bulk_delete` move to Trash. `empty_mailbox` (Trash or Junk only), `delete_mailbox` and `merge_mailbox` destroy permanently and need `confirm: true`, as do a Sieve overwrite or activation and a one-click unsubscribe. Contact and calendar deletes have no confirm gate.
+- **Structured refusals.** A refused or failed call comes back as a tool result with `isError: true` and a JSON body: the JMAP error type, or `needsConfirm`, `count` and `threshold`, `readOnly`, or the missing `capability`. The model sees it and can fix its call. Only an unknown tool name is a protocol error.
+- **Read-only labels.** Every local tool carries the `readOnlyHint` annotation, from the same flag that `FASTMAIL_READ_ONLY` uses; `official_*` tools keep Fastmail's own annotations. A host can ask before each write and let reads through. Read-only mode keeps the tool list the same and refuses every write, previews included.
 
 ## Tools at a glance
 
-91 tools. The full reference with every parameter is generated from the server itself: [docs/TOOLS.md](docs/TOOLS.md).
+91 tools. [docs/TOOLS.md](docs/TOOLS.md) is generated from the server itself: every default tool with its description and top-level parameters (type, required flag, description). Nested schemas and the optional `official_*` tools are not in it; the live tool list has the full schema.
 
 | Group | Tools |
 |---|---|
-| Find mail | `search_emails` (Gmail-style string), `advanced_search`, `list_emails`, `get_recent_emails`, `list_unread_across`, `summarize_mailbox`, `find_duplicates`, `extract_codes`, `list_attachments` |
-| Read mail | `get_email`, `get_thread`, `get_email_metadata`, `get_email_attachments`, `download_attachment` |
+| Find mail | `search_emails` (Gmail-style string), `advanced_search`, `list_emails`, `get_recent_emails`, body-free `search_emails_metadata`, `advanced_search_metadata`, `list_emails_metadata`, `list_unread_across`, `summarize_mailbox`, `find_duplicates`, `extract_codes`, `list_attachments` |
+| Read mail | `get_email`, `get_thread`, body-free `get_email_metadata` and `get_thread_metadata`, `get_email_attachments`, `download_attachment` |
 | Change mail | `move_email`, `mark_email_read`, `archive_email`, `pin_email`, `add_labels`, `remove_labels`, `report_spam`, `report_not_spam`, `unsubscribe`, `snooze_email`, `import_email` |
 | Bulk | `bulk_move`, `bulk_delete`, `bulk_mark_read`, `bulk_pin`, `bulk_add_labels`, `bulk_remove_labels`, `list_operations`, `undo_operation`, `export_operation_log` |
 | Folders | `list_mailboxes`, `get_mailbox`, `get_mailbox_by_name`, `create_mailbox`, `update_mailbox`, `bulk_update_mailboxes`, `merge_mailbox`, `delete_mailbox`, `empty_mailbox` |
@@ -133,11 +133,11 @@ Sieve, quota and the vacation responder exist as tools, but a plain API token ha
 
 ## For AI agents
 
-Three things teach an agent to use this server well. Each works alone; together they are best.
+Three texts teach an agent this server. The connect instructions and the served skill each work alone; `llms.txt` indexes the project texts.
 
 1. **Server instructions.** The server sends a short guide on connect: which tool fits which task, how to keep results small, the dry run then confirm flow. Every MCP client that honours `instructions` gets it for free. Source: [src/fork/instructions.ts](src/fork/instructions.ts).
 2. **The skill.** [skills/fastmail-mcp/SKILL.md](skills/fastmail-mcp/SKILL.md) is the long form with recipes and a checklist for folder work. The server hands it to the client itself through the MCP Skills extension (`io.modelcontextprotocol/skills`), so the skill always matches the server's version. The MCP extension matrix lists Claude Code, Claude on the web and VS Code Copilot as Skills clients. For a client without Skills support, copy the folder into your agent's skills directory. It names tools by their bare name and does not depend on any one client.
-3. **[llms.txt](llms.txt).** An index of the files an agent should read when it works on this repo rather than through it.
+3. **[llms.txt](llms.txt).** An index with links to the files an agent should read when it works on this repo rather than through it.
 
 Each tool also says whether it writes (`readOnlyHint`), and [docs/TOOLS.md](docs/TOOLS.md) marks every entry *Read-only.* or *Writes.*
 
@@ -157,7 +157,7 @@ Checked live against a real account. These are limits of the API token, not of t
 
 ## Development
 
-TypeScript, npm, Node 22 or newer.
+TypeScript, npm, Node 26 or newer.
 
 ```bash
 npm ci
@@ -165,6 +165,7 @@ npm run build          # tsc to dist/
 npm test               # node test runner over src/*.test.ts and src/fork/*.test.ts
 npm run scan:secrets   # upstream's secret and PII scanner, run before every push
 npm run docs:tools     # regenerate docs/TOOLS.md from the built server
+npm run docs:check     # fail when docs/TOOLS.md differs from the built server
 ```
 
 Tests mock the transport. They prove the shape of a call, not that Fastmail accepts it. Anything that touches the network gets a live run before it is called done. On Windows, three upstream symlink tests fail without Developer Mode; everything else must be green.
@@ -185,7 +186,7 @@ Working rules for this repo are in [AGENTS.md](AGENTS.md). Upstream's own guide,
 
 ## Staying current with upstream
 
-This is not a GitHub fork. It is an independent repo with upstream's history underneath, so it can stay private and still merge upstream cleanly. Changes to upstream files stay additive, and new behaviour lives in new files.
+This is not a GitHub fork. It is an independent repo with upstream's history underneath, so it merges upstream cleanly. Changes to upstream files stay additive, and new behaviour lives in new files.
 
 ```bash
 npm run check:upstream    # fetches upstream, writes UPSTREAM-UPDATE.md when there is news
