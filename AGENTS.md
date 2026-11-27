@@ -129,6 +129,13 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
   A wrong flag tells hosts a write is safe.
 - `npm run docs:tools` connects with `versionNegotiation: 'auto'`, so a docs
   run is also a live check of the 2026-07-28 path.
+- The server serves the repo's `skills/` folder through the Skills extension
+  (`io.modelcontextprotocol/skills`, SDK `ext/skills`, wired in
+  `src/fork/skills.ts`). That is why `buildServer` makes an `McpServer` and
+  sets the raw tool handlers on `server.server`. Everything in `skills/` is
+  published to every client, so it holds public-safe method only; account
+  facts stay in the owner's private skill copy outside the repo. A skill that
+  fails to load is skipped with a stderr line; the tools keep working.
 
 ## GitHub Actions in this fork
 
