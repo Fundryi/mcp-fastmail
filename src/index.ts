@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SDK v2. The aliases keep upstream's v1 names so the body below merges cleanly.
 import {
-  Server,
+  McpServer,
   ProtocolErrorCode as ErrorCode,
   ProtocolError as McpError,
   type CallToolRequest,
@@ -16,26 +16,28 @@ import { validateHttpsUrl } from './url-validation.js';
 import { coerceRecipients, coerceStringArray, coerceBool, redactBearerTokens, registerSecret } from './coerce.js';
 import { mergeForkTools, runForkTool, guardReadOnly, toToolError } from './fork/index.js';
 import { INSTRUCTIONS } from './fork/instructions.js';
+import { attachSkills } from './fork/skills.js';
 
 const STDIO_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 
 // serveStdio may build more than one instance per process (a discarded probe,
 // then the real one), so the server is made by a factory, not once.
-function buildServer(): Server {
-  const server = new Server(
+function buildServer(): McpServer {
+  const server = new McpServer(
     {
       name: 'fastmail-mcp',
       version: '1.13.4',
     },
     {
       capabilities: {
-        tools: {},
+        tools: { listChanged: false },
       },
       instructions: INSTRUCTIONS,
     }
   );
-  server.setRequestHandler('tools/list', listToolsHandler);
-  server.setRequestHandler('tools/call', callToolHandler);
+  server.server.setRequestHandler('tools/list', listToolsHandler);
+  server.server.setRequestHandler('tools/call', callToolHandler);
+  attachSkills(server);
   return server;
 }
 

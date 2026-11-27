@@ -33,6 +33,9 @@ Steps:
    re-add @modelcontextprotocol/sdk, keep serveStdio(buildServer) in
    src/index.ts, and port any new v1 import to the v2 name (McpError and
    ErrorCode are aliases of ProtocolError and ProtocolErrorCode there).
+   buildServer makes an McpServer, sets the tool handlers on server.server
+   and calls attachSkills(server): keep all three, or the skills/ folder
+   stops being served.
 3. npm ci
 4. npm run build && npm test && npm run scan:secrets
 5. Read the upstream commits below. If one adds a feature we also ported,

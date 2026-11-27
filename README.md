@@ -136,7 +136,7 @@ Sieve, quota and the vacation responder exist as tools, but a plain API token ha
 Three things teach an agent to use this server well. Each works alone; together they are best.
 
 1. **Server instructions.** The server sends a short guide on connect: which tool fits which task, how to keep results small, the dry run then confirm flow. Every MCP client that honours `instructions` gets it for free. Source: [src/fork/instructions.ts](src/fork/instructions.ts).
-2. **The skill.** [skills/fastmail-mcp/SKILL.md](skills/fastmail-mcp/SKILL.md) is the long form with recipes and a checklist for folder work. Copy the folder into your agent's skills directory. It names tools by their bare name and does not depend on any one client.
+2. **The skill.** [skills/fastmail-mcp/SKILL.md](skills/fastmail-mcp/SKILL.md) is the long form with recipes and a checklist for folder work. The server hands it to the client itself through the MCP Skills extension (`io.modelcontextprotocol/skills`), so the skill always matches the server's version. In Claude Code it shows up as `/<server>:fastmail-mcp`. For a client without Skills support, copy the folder into your agent's skills directory. It names tools by their bare name and does not depend on any one client.
 3. **[llms.txt](llms.txt).** An index of the files an agent should read when it works on this repo rather than through it.
 
 Each tool also says whether it writes (`readOnlyHint`), and [docs/TOOLS.md](docs/TOOLS.md) marks every entry *Read-only.* or *Writes.*
