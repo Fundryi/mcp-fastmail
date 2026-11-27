@@ -103,7 +103,7 @@ elevated shell. They pass on Linux and in CI. Everything else must be green.
 
 ## House style
 
-TypeScript, npm, Node 20+. `npm ci`, `npm run build`, `npm test`,
+TypeScript, npm, Node 22+ (CI runs 22, 24 and 26). `npm ci`, `npm run build`, `npm test`,
 `npm run scan:secrets`. Match upstream's conventions in files we add.
 
 ## MCP protocol and SDK

@@ -67,7 +67,7 @@ Fastmail's own MCP is the only one that reaches Notes and the company directory.
 
 ## Quick start
 
-Needs Node.js 20 or newer and a Fastmail API token. Create the token at Fastmail, Settings, Privacy & Security, Integrations, API tokens. Give it the scopes you plan to use: Email, Email submission, Contacts, Masked Email.
+Needs Node.js 22 or newer and a Fastmail API token. Create the token at Fastmail, Settings, Privacy & Security, Integrations, API tokens. Give it the scopes you plan to use: Email, Email submission, Contacts, Masked Email.
 
 ```bash
 git clone https://github.com/Fundryi/mcp-fastmail.git && cd mcp-fastmail
@@ -157,7 +157,7 @@ Checked live against a real account. These are limits of the API token, not of t
 
 ## Development
 
-TypeScript, npm, Node 20 or newer.
+TypeScript, npm, Node 22 or newer.
 
 ```bash
 npm ci
