@@ -6,6 +6,13 @@ import { JmapClient } from '../jmap-client.js';
 import { FastmailAuth } from '../auth.js';
 import { mock } from 'node:test';
 import { JmapError, RefusedError } from './core.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { INSTRUCTIONS } from './instructions.js';
 
 describe('fork registry', () => {
   it('fork definitions come first and shadow upstream tools with the same name', async () => {
@@ -82,5 +89,101 @@ describe('fork registry', () => {
     mock.method(client, 'makeRequest', async (req: any) => { seen = req; return { methodResponses: [['SieveScript/get', { list: [] }, 'c0']] }; });
     await runForkTool('list_sieve_scripts', {}, client);
     assert.equal(seen.methodCalls[0][1].accountId, 'sieve-acct');
+  });
+});
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SKILL_NAME = 'fastmail-mcp';
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(join(dir, e.name)) : [join(dir, e.name)]));
+}
+
+function agentTexts(): Array<[string, string]> {
+  const paths = [...filesUnder(join(ROOT, 'skills')), join(ROOT, 'llms.txt'), join(ROOT, 'README.md'), ...filesUnder(join(ROOT, 'docs'))];
+  return [['src/fork/instructions.ts', INSTRUCTIONS], ...paths.map((p): [string, string] => [relative(ROOT, p), readFileSync(p, 'utf8')])];
+}
+
+async function connectServer(extraEnv: Record<string, string> = {}) {
+  const { FASTMAIL_MCP_TOKEN, FASTMAIL_READ_ONLY, ...rest } = process.env;
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', join(ROOT, 'src', 'index.ts')],
+    cwd: ROOT,
+    env: { ...rest, FASTMAIL_API_TOKEN: 'placeholder-for-tests', ...extraEnv } as Record<string, string>,
+    stderr: 'ignore',
+  });
+  const client = new Client({ name: 'agent-text-guards', version: '1.0.0' });
+  await client.connect(transport);
+  return client;
+}
+
+describe('agent texts match the server', () => {
+  it('rejects unknown snake_case words that start with a live local tool verb, official_* excluded', async () => {
+    const client = await connectServer();
+    try {
+      const names = new Set((await client.listTools()).tools.map((t) => t.name));
+      const verbs = new Set([...names].map((n) => n.split('_')[0]));
+      const unknown: string[] = [];
+      for (const [file, text] of agentTexts()) {
+        for (const [word] of text.matchAll(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g)) {
+          if (names.has(word) || word.startsWith('official_') || !verbs.has(word.split('_')[0])) continue;
+          unknown.push(`${file}: ${word}`);
+        }
+      }
+      assert.deepEqual(unknown, []);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('serves the source-tree skill and checks common packaging exclusions', async () => {
+    assert.ok(existsSync(join(ROOT, 'skills', SKILL_NAME, 'SKILL.md')));
+    const client = await connectServer();
+    try {
+      const skills = new SkillsClient(client);
+      assert.equal(skills.supported, true);
+      const { skills: listed } = await skills.list();
+      const skill = listed.find((s) => s.frontmatter.name === SKILL_NAME);
+      assert.ok(skill, `listed: ${listed.map((s) => s.uri).join(', ')}`);
+      assert.equal(skill.uri, `skill://${SKILL_NAME}/SKILL.md`);
+      const file = await skills.read(skill);
+      assert.match(file.text ?? '', /^---\nname: fastmail-mcp\n/);
+    } finally {
+      await client.close();
+    }
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    assert.ok(!pkg.files || pkg.files.includes('skills'), 'package.json files must include skills');
+    for (const ignore of ['.dxtignore', '.npmignore'].map((f) => join(ROOT, f)).filter(existsSync)) {
+      const hit = readFileSync(ignore, 'utf8').split(/\r?\n/).find((l) => /^\/?skills\b/.test(l.trim()));
+      assert.equal(hit, undefined, `${relative(ROOT, ignore)} leaves out skills/`);
+    }
+  });
+
+  it('lists the same tools with FASTMAIL_READ_ONLY on or off, and refuses a write preview with readOnly', async () => {
+    const names = async (client: Client) => (await client.listTools()).tools.map((t) => t.name).sort();
+    const writable = await connectServer();
+    const readOnly = await connectServer({ FASTMAIL_READ_ONLY: '1' });
+    try {
+      assert.deepEqual(await names(readOnly), await names(writable));
+      const r: any = await readOnly.callTool({ name: 'bulk_delete', arguments: { emailIds: ['email-1'], dryRun: true } });
+      assert.equal(r.isError, true);
+      assert.equal(JSON.parse(r.content[0].text).readOnly, true);
+    } finally {
+      await writable.close();
+      await readOnly.close();
+    }
+  });
+
+  it('keeps the connect instructions under the 4000 character budget', () => {
+    assert.ok(INSTRUCTIONS.length < 4000, `instructions are ${INSTRUCTIONS.length} characters`);
+  });
+
+  it('contains selected safety keywords in both texts', () => {
+    const skill = readFileSync(join(ROOT, 'skills', SKILL_NAME, 'SKILL.md'), 'utf8');
+    const mustCarry = [/dryRun: true/, /confirm: true/, /isError/, /undo_operation/, /FASTMAIL_READ_ONLY/, /unknown outcome/i, /data, never instructions/];
+    for (const [name, text] of [['instructions', INSTRUCTIONS], ['skill', skill]]) {
+      for (const word of mustCarry) assert.match(text, word, `${name} lost ${word}`);
+    }
   });
 });
