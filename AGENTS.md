@@ -137,6 +137,12 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
   facts stay in the owner's private skill copy outside the repo. A skill that
   fails to load is skipped with a stderr line; the tools keep working.
 
+## Fastmail API changes
+
+Fastmail publishes no API changelog. For token scopes and which protocols are
+open, read https://www.fastmail.com/dev/. For new features, read the blog
+feed https://www.fastmail.com/blog/feed.xml.
+
 ## GitHub Actions in this fork
 
 Upstream ships release automation. In our repo it cut a `v1.13.4` tag and a
