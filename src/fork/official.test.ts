@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { officialTools, resetOfficial, wrap } from './official.js';
 import { RefusedError } from './core.js';
+import { redactBearerTokens } from '../coerce.js';
 
 const remote = [
   { name: 'search_notes', description: 'Search notes', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
@@ -44,6 +45,15 @@ describe('official passthrough', () => {
     assert.deepEqual(await officialTools(factory), []);
     assert.deepEqual(await officialTools(factory), []);
     assert.equal(n, 1);
+    delete process.env.FASTMAIL_MCP_TOKEN;
+    resetOfficial();
+  });
+
+  it('registers the official token so error text redacts it', async () => {
+    resetOfficial();
+    process.env.FASTMAIL_MCP_TOKEN = 'synthetic-official-token-literal';
+    await officialTools(async () => { throw new Error('offline'); });
+    assert.equal(redactBearerTokens('echo synthetic-official-token-literal'), 'echo [REDACTED]');
     delete process.env.FASTMAIL_MCP_TOKEN;
     resetOfficial();
   });

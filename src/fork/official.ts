@@ -5,6 +5,7 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { ForkTool, ToolDef } from './core.js';
 import { RefusedError } from './core.js';
+import { registerSecret } from '../coerce.js';
 
 export const OFFICIAL_URL = 'https://api.fastmail.com/mcp';
 export const PREFIX = 'official_';
@@ -70,6 +71,7 @@ export function officialTools(factory: (token: string) => Promise<OfficialClient
   if (loading) return loading;
   const token = officialToken();
   if (!token) return (loading = Promise.resolve([]));
+  registerSecret(token);
   loading = (async () => {
     try {
       const c = await factory(token);

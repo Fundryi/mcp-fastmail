@@ -156,7 +156,7 @@ export const tools: ForkTool[] = [
   {
     def: { name: 'validate_sieve', description: 'Validate Sieve content and return { valid, error }. Uploads a temporary blob for RFC validation, without creating or activating a script.' + capabilityHelp,
       inputSchema: { type: 'object', properties: { content: string }, required: ['content'] } },
-    write: false,
+    write: true,
     async run(args, { client }) {
       const content = contentArg(args);
       await capabilities(client, 'sieve', 'blob');

@@ -72,7 +72,8 @@ This repo is public: everything committed is published.
 What the server refuses and how writes are gated:
 
 - `FASTMAIL_READ_ONLY=1` makes every write-classified tool refuse with
-  `{ readOnly }`, its `dryRun` preview and `download_attachment` included. The
+  `{ readOnly }`, its `dryRun` preview, `validate_sieve` (it uploads a
+  temporary blob) and `download_attachment` included. The
   tool list stays the same; `readOnlyHint` marks each local tool, and
   `official_*` tools keep Fastmail's annotations.
 - The six email bulk tools preview with `dryRun: true` (count and up to 200
@@ -138,9 +139,12 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
   probe it throws away, then the real one). Keep state at module level, never
   on the server object.
 - Tool errors become `isError` results with a JSON body. The outer handler
-  maps thrown errors through `toToolError` in `src/fork/index.ts`, redacted;
-  fork refusals and `JmapError` currently return straight from `runForkTool`
-  without redaction. Only an unknown tool name is a protocol error (-32602).
+  maps thrown errors through `toToolError` in `src/fork/index.ts`, and
+  `runForkTool` sends fork refusals and `JmapError` through it too. It redacts
+  every string and key in the body, nested `jmap` fields included, keeping
+  `toJSON` serialization. The API token, the CalDAV and WebDAV credentials
+  and `FASTMAIL_MCP_TOKEN` are registered secrets. Only an unknown
+  tool name is a protocol error (-32602).
   A tool throws; it does not build its own error result.
 - A fork tool's `write` flag drives `FASTMAIL_READ_ONLY` and the
   `readOnlyHint` annotation. An upstream write tool goes in `UPSTREAM_WRITE`.

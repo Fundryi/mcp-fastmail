@@ -6,6 +6,7 @@ import { JmapClient } from '../jmap-client.js';
 import { FastmailAuth } from '../auth.js';
 import { mock } from 'node:test';
 import { JmapError, RefusedError } from './core.js';
+import { registerSecret } from '../coerce.js';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
@@ -76,6 +77,21 @@ describe('fork registry', () => {
     const r: any = await runForkTool('list_sieve_scripts', {}, client);
     assert.equal(r.isError, true);
     assert.match(r.content[0].text, /urn:ietf:params:jmap:sieve/);
+  });
+
+  it('redacts every string of a fork error body, nested JMAP fields included', async () => {
+    registerSecret('synthetic-literal-for-redaction');
+    const client = new JmapClient(new FastmailAuth({ apiToken: 'fake-token' }));
+    const at = new Date(0);
+    mock.method(client, 'getSession', async () => {
+      throw new JmapError('fixture', 'saw synthetic-literal-for-redaction', { echo: ['synthetic-literal-for-redaction'], 'synthetic-literal-for-redaction': 1, at });
+    });
+    const r: any = await runForkTool('list_sieve_scripts', {}, client);
+    assert.equal(r.isError, true);
+    assert.deepEqual(JSON.parse(r.content[0].text), {
+      error: 'JMAP fixture: saw [REDACTED]',
+      jmap: { type: 'fixture', description: 'saw [REDACTED]', detail: { echo: ['[REDACTED]'], '[REDACTED]': 1, at: at.toJSON() } },
+    });
   });
 
   it('uses the capability primary account for non-mail calls', async () => {

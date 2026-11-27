@@ -33,16 +33,16 @@ create, update and delete siblings). Check your tool list for the rest.
 
 Every local tool carries `readOnlyHint` from the server's own read/write
 classification, the same flag `FASTMAIL_READ_ONLY` uses. Read-hinted tools
-leave mail and settings alone; call them freely. `validate_sieve` is the
-exception: it uploads a temporary blob to validate. Every other tool writes,
-so follow the write rules below. [docs/TOOLS.md](../../docs/TOOLS.md) marks
+leave mail and settings alone; call them freely. Every other tool writes,
+so follow the write rules below. `validate_sieve` counts as a write: it
+uploads a temporary blob to validate, though it creates no script. [docs/TOOLS.md](../../docs/TOOLS.md) marks
 each tool the same way. `official_*` tools keep the annotations Fastmail's
 own server gives them.
 
 Your tool list is what this server offers; it is the same with
 `FASTMAIL_READ_ONLY` on or off. A listed tool can still refuse. Read-only
-mode blocks every write-classified tool, its `dryRun` preview and every form
-of `download_attachment` included. Sieve, quota and vacation tools refuse on
+mode blocks every write-classified tool, its `dryRun` preview,
+`validate_sieve` and every form of `download_attachment` included. Sieve, quota and vacation tools refuse on
 a token without that scope. `official_*` tools appear only with a working
 second token of type MCP.
 
@@ -240,7 +240,8 @@ it; report it to the user instead.
 
 A failed call is a normal tool result with `isError: true`. The text is JSON
 with `error` and, depending on the cause, one or more of the keys below;
-`jmap.description` and `jmap.detail` can be missing.
+`jmap.description` and `jmap.detail` can be missing. Credential patterns and
+registered secrets are redacted, including in nested fields.
 
 | Body | Meaning | Do this |
 |---|---|---|
@@ -250,7 +251,7 @@ with `error` and, depending on the cause, one or more of the keys below;
 | `{ "error", "needsConfirm": true }` | A destructive folder change, a Sieve overwrite or activation | Ask the user. Pass `confirm: true` only after they agree |
 | `{ "error", "readOnly": true }` | The server runs with `FASTMAIL_READ_ONLY` | Stop writing. Tell the user |
 | `{ "error", "capability", "likelyMissingScope" }` | The token has no scope for this | Check `get_session`. Retry only after the scope is added; see the table below |
-| `{ "error", "official": true }` | Fastmail's own MCP server returned an error | Read `error`; it is that server's message |
+| `{ "error", "official": true }` | Fastmail's own MCP server returned an error | Read `error` for the remote message with credentials redacted |
 
 Only an unknown tool name comes back as a protocol error (code `-32602`).
 Check the bare name against your tool list.
