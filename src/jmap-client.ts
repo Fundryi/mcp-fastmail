@@ -24,6 +24,11 @@ export interface JmapResponse {
   sessionState: string;
 }
 
+function bareMessageIds(ids?: string[]): string[] | undefined {
+  const bare = ids?.flatMap(id => id.split(/\s+/)).map(id => id.replace(/^<|>$/g, '')).filter(Boolean);
+  return bare?.length ? bare : undefined;
+}
+
 /** Match an email address against an identity, supporting wildcard identities (e.g. *@example.com). */
 function matchesIdentity(identityEmail: string, address: string): boolean {
   const identity = identityEmail.toLowerCase();
@@ -622,6 +627,8 @@ export class JmapClient {
       ? await this.resolveAttachments(email.attachments, email.downloadDir)
       : undefined;
 
+    const inReplyTo = bareMessageIds(email.inReplyTo);
+    const references = bareMessageIds(email.references);
     const emailObject = {
       mailboxIds: initialMailboxIds,
       keywords: { $draft: true },
@@ -630,8 +637,8 @@ export class JmapClient {
       cc: email.cc?.map(addr => ({ email: addr })) || [],
       bcc: email.bcc?.map(addr => ({ email: addr })) || [],
       subject: email.subject,
-      ...(email.inReplyTo && { inReplyTo: email.inReplyTo }),
-      ...(email.references && { references: email.references }),
+      ...(inReplyTo && { inReplyTo }),
+      ...(references && { references }),
       ...(email.replyTo?.length && { replyTo: email.replyTo.map(addr => ({ email: addr })) }),
       textBody: email.textBody ? [{ partId: 'text', type: 'text/plain' }] : undefined,
       htmlBody: email.htmlBody ? [{ partId: 'html', type: 'text/html' }] : undefined,
@@ -771,8 +778,10 @@ export class JmapClient {
     if (email.cc?.length) emailObject.cc = email.cc.map(addr => ({ email: addr }));
     if (email.bcc?.length) emailObject.bcc = email.bcc.map(addr => ({ email: addr }));
     if (email.subject) emailObject.subject = email.subject;
-    if (email.inReplyTo?.length) emailObject.inReplyTo = email.inReplyTo;
-    if (email.references?.length) emailObject.references = email.references;
+    const inReplyTo = bareMessageIds(email.inReplyTo);
+    const references = bareMessageIds(email.references);
+    if (inReplyTo) emailObject.inReplyTo = inReplyTo;
+    if (references) emailObject.references = references;
     if (email.replyTo?.length) emailObject.replyTo = email.replyTo.map(addr => ({ email: addr }));
     if (email.textBody) emailObject.textBody = [{ partId: 'text', type: 'text/plain' }];
     if (email.htmlBody) emailObject.htmlBody = [{ partId: 'html', type: 'text/html' }];

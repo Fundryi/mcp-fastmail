@@ -134,8 +134,8 @@ describe('reply_email', () => {
     const out: any = await tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'thanks', replyAll: true }, { client });
     const draft = find(calls, 'Email/set').create.draft;
     assert.equal(draft.subject, 'Re: Hello');
-    assert.deepEqual(draft.inReplyTo, ['<orig@example.com>']);
-    assert.deepEqual(draft.references, ['<root@example.com>', '<orig@example.com>']);
+    assert.deepEqual(draft.inReplyTo, ['orig@example.com']);
+    assert.deepEqual(draft.references, ['root@example.com', 'orig@example.com']);
     assert.equal(draft.from[0].email, 'alias@example.com');
     assert.deepEqual(draft.to, [{ email: 'them@example.com' }]);
     assert.deepEqual(draft.cc, [{ email: 'third@example.com' }]);
