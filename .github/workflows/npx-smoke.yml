@@ -38,7 +38,7 @@ jobs:
           npm ci
           npm pack
           TARBALL="$(ls fastmail-mcp-*.tgz)"
-          tar -tzf "$TARBALL" | grep -qx 'package/skills/fastmail-mcp/SKILL.md' || { echo "tarball leaves out skills/fastmail-mcp/SKILL.md" >&2; exit 1; }
+          tar -tzf "$TARBALL" | grep -x 'package/skills/fastmail-mcp/SKILL.md' > /dev/null || { echo "tarball leaves out skills/fastmail-mcp/SKILL.md" >&2; exit 1; }
           export HOME="$(mktemp -d)"
           REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"npx-smoke","version":"0.0.0"}}}'
           # The server answers initialize and exits 0 when stdin closes; the
