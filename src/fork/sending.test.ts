@@ -32,7 +32,7 @@ function makeClient(opts: { mailboxes?: any[]; capabilities?: any; email?: any }
         case 'Email/set':
           return [method, args.create ? { created: { draft: { id: 'em-new' } } } : { updated: { [Object.keys(args.update)[0]]: null } }, tag];
         case 'EmailSubmission/set':
-          return [method, args.create ? { created: { sub: { id: 'sub-1', sendAt: FUTURE, undoStatus: 'pending' } } } : { updated: { [Object.keys(args.update)[0]]: null } }, tag];
+          return [method, args.create ? { created: { submission: { id: 'sub-1', sendAt: FUTURE, undoStatus: 'pending' } } } : { updated: { [Object.keys(args.update)[0]]: null } }, tag];
         case 'EmailSubmission/query':
           return [method, { ids: ['sub-1'] }, tag];
         case 'EmailSubmission/get':
@@ -75,6 +75,13 @@ describe('pickIdentity', () => {
 });
 
 describe('send_email', () => {
+  it('writes From from the chosen identity when two share an address', async () => {
+    const { client, calls } = makeClient();
+    mock.method(client, 'getIdentities', async () => [MAIN, { ...MAIN, id: 'id-work', name: 'Work' }]);
+    await tool('send_email').run({ to: 'you@example.com', subject: 'S', textBody: 'B', identityId: 'id-work' }, { client });
+    assert.deepEqual(find(calls, 'Email/set').create.draft.from, [{ name: 'Work', email: 'me@example.com' }]);
+    assert.equal(find(calls, 'EmailSubmission/set').create.submission.identityId, 'id-work');
+  });
   it('creates a draft then submits with identity and moves drafts -> sent', async () => {
     const { client, calls } = makeClient();
     const out: any = await tool('send_email').run({ to: 'you@example.com', cc: ['cc@example.com'], subject: 'S', textBody: 'B', fromEmail: 'alias@example.com' }, { client });
@@ -83,13 +90,13 @@ describe('send_email', () => {
     assert.deepEqual(draft.create.draft.mailboxIds, { 'mb-drafts': true });
     const sub = find(calls, 'EmailSubmission/set');
     assert.equal(sub.accountId, ACCOUNT_ID);
-    assert.deepEqual(sub.create.sub, {
+    assert.deepEqual(sub.create.submission, {
       emailId: 'em-new',
       identityId: 'id-alias',
       envelope: { mailFrom: { email: 'alias@example.com' }, rcptTo: [{ email: 'you@example.com' }, { email: 'cc@example.com' }] },
     });
     assert.deepEqual(sub.onSuccessUpdateEmail, {
-      '#sub': { 'keywords/$draft': null, 'keywords/$seen': true, 'mailboxIds/mb-drafts': null, 'mailboxIds/mb-sent': true },
+      '#submission': { 'keywords/$draft': null, 'keywords/$seen': true, 'mailboxIds/mb-drafts': null, 'mailboxIds/mb-sent': true },
     });
     assert.equal(out.submissionId, 'sub-1');
     assert.deepEqual(out.identity, { id: 'id-alias', email: 'alias@example.com', name: 'Alias' });
@@ -97,7 +104,7 @@ describe('send_email', () => {
   it('sendAt becomes holduntil on the envelope, never a create property', async () => {
     const { client, calls } = makeClient();
     const out: any = await tool('send_email').run({ to: ['you@example.com'], subject: 'S', textBody: 'B', sendAt: FUTURE }, { client });
-    const sub = find(calls, 'EmailSubmission/set').create.sub;
+    const sub = find(calls, 'EmailSubmission/set').create.submission;
     assert.equal(sub.sendAt, undefined);
     assert.equal(sub.envelope.mailFrom.parameters.holduntil, FUTURE);
     assert.equal(sub.identityId, 'id-main');
@@ -139,7 +146,7 @@ describe('reply_email', () => {
     assert.equal(draft.from[0].email, 'alias@example.com');
     assert.deepEqual(draft.to, [{ email: 'them@example.com' }]);
     assert.deepEqual(draft.cc, [{ email: 'third@example.com' }]);
-    assert.equal(find(calls, 'EmailSubmission/set').create.sub.identityId, 'id-alias');
+    assert.equal(find(calls, 'EmailSubmission/set').create.submission.identityId, 'id-alias');
     assert.equal(out.submissionId, 'sub-1');
   });
   it('send=false saves a draft and skips submission', async () => {
@@ -151,7 +158,7 @@ describe('reply_email', () => {
   it('never sends on an unclear send value', async () => {
     for (const send of ['no', '0', 'off', '', 0]) {
       const { client, calls } = makeClient({ email: ORIGINAL });
-      await assert.rejects(tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'x', send }, { client }), RefusedError);
+      await assert.rejects(tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'x', send }, { client }), /expected true or false/);
       assert.equal(find(calls, 'Email/set'), undefined);
       assert.equal(find(calls, 'EmailSubmission/set'), undefined);
     }
@@ -178,7 +185,7 @@ describe('forward_email', () => {
       'FYI\n\n---------- Forwarded message ----------\nFrom: Them <them@example.com>\nDate: 2026-01-01T00:00:00Z\nSubject: Hello\nTo: alias@example.com, third@example.com\nCc: me@example.com\n\noriginal text'
     );
     assert.deepEqual(draft.attachments, [{ blobId: 'blob-1', type: 'application/pdf', name: 'a.pdf', disposition: 'attachment' }]);
-    assert.equal(find(calls, 'EmailSubmission/set').create.sub.emailId, 'em-new');
+    assert.equal(find(calls, 'EmailSubmission/set').create.submission.emailId, 'em-new');
   });
   it('strips HTML when there is no text part and honours includeAttachments=false', async () => {
     const html = { ...ORIGINAL, textBody: [], htmlBody: [{ partId: '2' }], bodyValues: { '2': { value: '<p>Hi <b>there</b></p><p>bye</p>' } } };
@@ -241,5 +248,8 @@ describe('pickIdentity catch-all', () => {
     ]);
     const r = await pickIdentity(client, { matchAddresses: ['shop@example.org'] });
     assert.deepEqual({ id: r.id, email: r.email }, { id: 'i-wild', email: 'shop@example.org' });
+    for (const fromEmail of ['me@example.com', undefined]) {
+      await assert.rejects(pickIdentity(client, { identityId: 'i-wild', fromEmail }), /catch-all/);
+    }
   });
 });

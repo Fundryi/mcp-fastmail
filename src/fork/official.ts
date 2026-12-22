@@ -5,7 +5,7 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { ForkTool, ToolDef } from './core.js';
 import { RefusedError } from './core.js';
-import { registerSecret } from '../coerce.js';
+import { redactBearerTokens, registerSecret } from '../coerce.js';
 
 export const OFFICIAL_URL = 'https://api.fastmail.com/mcp';
 export const PREFIX = 'official_';
@@ -78,7 +78,7 @@ export function officialTools(factory: (token: string) => Promise<OfficialClient
       const { tools } = await c.listTools();
       return wrap(tools, (p) => c.callTool(p), !caldavConfigured());
     } catch (e) {
-      console.error(`Fastmail official MCP not reachable, passthrough disabled: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`Fastmail official MCP not reachable, passthrough disabled: ${redactBearerTokens(e instanceof Error ? e.message : String(e))}`);
       return [];
     }
   })();

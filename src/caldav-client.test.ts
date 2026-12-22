@@ -146,6 +146,57 @@ describe('parseICalValue', () => {
     const vevent = 'DESCRIPTION:This is a long\n description that wraps\nSUMMARY:Test';
     assert.equal(parseICalValue(vevent, 'DESCRIPTION'), 'This is a longdescription that wraps');
   });
+
+  it('skips nested subcomponents like VALARM so alarm properties are not returned', () => {
+    const alarmOnly = [
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'SUMMARY:Meeting',
+      'BEGIN:VALARM',
+      'TRIGGER:-PT15M',
+      'DESCRIPTION:Alarm reminder text',
+      'END:VALARM',
+      'END:VEVENT',
+    ].join('\r\n');
+    assert.equal(parseICalValue(alarmOnly, 'DESCRIPTION'), undefined);
+    assert.equal(parseICalValue(alarmOnly, 'SUMMARY'), 'Meeting');
+
+    const both = [
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'BEGIN:VALARM',
+      'DESCRIPTION:Alarm reminder text',
+      'END:VALARM',
+      'DESCRIPTION:Real event description',
+      'END:VEVENT',
+    ].join('\r\n');
+    assert.equal(parseICalValue(both, 'DESCRIPTION'), 'Real event description');
+  });
+
+  it('does not treat folded continuation lines that look like BEGIN/END as component boundaries', () => {
+    const foldedBegin = [
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' BEGIN:VALARM',
+      'SUMMARY:Title after folded text',
+      'END:VEVENT',
+    ].join('\r\n');
+    assert.equal(parseICalValue(foldedBegin, 'SUMMARY'), 'Title after folded text');
+    assert.equal(parseICalValue(foldedBegin, 'DESCRIPTION'), 'Notes belowBEGIN:VALARM');
+
+    const foldedEnd = [
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'BEGIN:VALARM',
+      'LOCATION:Alarm location',
+      'END:VALARM',
+      'END:VEVENT',
+    ].join('\r\n');
+    assert.equal(parseICalValue(foldedEnd, 'LOCATION'), undefined);
+  });
 });
 
 describe('formatICalDate', () => {
@@ -175,6 +226,35 @@ describe('formatICalDate', () => {
 });
 
 describe('parseCalendarObject', () => {
+  it('reads timeZone from DTSTART TZID (quoted or not), undefined for UTC', () => {
+    const make = (dtstart: string) => ({
+      url: '/cal/evt.ics',
+      data: ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:evt@fm', dtstart,
+        'SUMMARY:Meeting', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n'),
+    } as any);
+    assert.equal(parseCalendarObject(make('DTSTART;TZID=Europe/Rome:20260320T083000')).timeZone, 'Europe/Rome');
+    assert.equal(parseCalendarObject(make('DTSTART;TZID="Europe/Rome":20260320T083000')).timeZone, 'Europe/Rome');
+    assert.equal(parseCalendarObject(make('DTSTART:20260320T083000Z')).timeZone, undefined);
+  });
+
+  it('reads TRANSP when present, leaves it undefined otherwise', () => {
+    const make = (extra: string[]) => ({
+      url: '/cal/evt.ics',
+      data: ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:evt@fm', 'DTSTART:20260401T100000Z',
+        'DTEND:20260401T110000Z', 'SUMMARY:Meeting', ...extra, 'END:VEVENT', 'END:VCALENDAR'].join('\r\n'),
+    } as any);
+
+    assert.equal(parseCalendarObject(make(['TRANSP:TRANSPARENT'])).transparency, 'TRANSPARENT');
+    assert.equal(parseCalendarObject(make([])).transparency, undefined);
+    // DURATION path (no DTEND) also surfaces TRANSP
+    const durationObj = {
+      url: '/cal/evt.ics',
+      data: ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:evt@fm', 'DTSTART:20260401T100000Z',
+        'DURATION:PT1H', 'SUMMARY:Meeting', 'TRANSP:OPAQUE', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n'),
+    } as any;
+    assert.equal(parseCalendarObject(durationObj).transparency, 'OPAQUE');
+  });
+
   it('parses a full calendar object with VTIMEZONE + VEVENT', () => {
     const data = [
       'BEGIN:VCALENDAR',
@@ -426,6 +506,30 @@ describe('CalDAVCalendarClient.getCalendarEvents', () => {
     const callArgs = mockDAVClient.fetchCalendarObjects.mock.calls[0].arguments[0];
     assert.equal(callArgs.timeRange, undefined);
   });
+
+  it('splits expanded occurrences without ending at folded END:VEVENT text', async () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:e1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'DTSTART:20260325T100000Z',
+      'SUMMARY:Occurrence one',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:e1',
+      'DTSTART:20260326T100000Z',
+      'SUMMARY:Occurrence two',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const { client } = createMockedClient([{ data, url: '/e.ics' }]);
+    const events = await client.getCalendarEvents(
+      undefined, 50, '2026-03-25T00:00:00Z', '2026-03-27T00:00:00Z',
+    );
+    assert.deepEqual(events.map(e => e.title), ['Occurrence one', 'Occurrence two']);
+  });
 });
 
 describe('validateAndFormatICalDate', () => {
@@ -536,6 +640,44 @@ describe('CalDAVCalendarClient.updateCalendarEvent', () => {
     (client as any).client = mockDAVClient;
     return { client, mockDAVClient };
   }
+
+  it('sets TZID on updated times only when start/end are given', async () => {
+    const ical = makeFullIcal('evt1@fm', 'T', '20260401T100000Z', '20260401T110000Z');
+    const set = createMockedClientWithUpdateDelete([{ data: ical, url: '/cal/evt1.ics' }]);
+    await set.client.updateCalendarEvent('evt1@fm', { start: '2026-04-01T09:00:00', end: '2026-04-01T10:00:00', timeZone: 'America/New_York' });
+    const data = set.mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
+    assert.ok(data.includes('DTSTART;TZID=America/New_York:20260401T090000'));
+    assert.ok(data.includes('DTEND;TZID=America/New_York:20260401T100000'));
+
+    await assert.rejects(
+      () => createMockedClientWithUpdateDelete([{ data: ical, url: '/cal/evt1.ics' }]).client.updateCalendarEvent('evt1@fm', { timeZone: 'America/New_York' }),
+      /timeZone requires start and\/or end/
+    );
+  });
+
+  it('sets, replaces and clears TRANSP', async () => {
+    const objects = [{ data: makeFullIcal('evt1@fm', 'T', '20260401T100000Z', '20260401T110000Z'), url: '/cal/evt1.ics' }];
+    const set = createMockedClientWithUpdateDelete(objects);
+    await set.client.updateCalendarEvent('evt1@fm', { transparency: 'TRANSPARENT' });
+    assert.ok(set.mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data.includes('TRANSP:TRANSPARENT'));
+
+    const existing = [{ data: makeFullIcal('evt2@fm', 'T', '20260401T100000Z', '20260401T110000Z').replace('SUMMARY:T', 'SUMMARY:T\r\nTRANSP:TRANSPARENT'), url: '/cal/evt2.ics' }];
+    const replaced = createMockedClientWithUpdateDelete(existing);
+    await replaced.client.updateCalendarEvent('evt2@fm', { transparency: 'OPAQUE' });
+    const replacedData = replaced.mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
+    assert.ok(replacedData.includes('TRANSP:OPAQUE'));
+    assert.ok(!replacedData.includes('TRANSP:TRANSPARENT'));
+
+    const cleared = createMockedClientWithUpdateDelete(existing);
+    await cleared.client.updateCalendarEvent('evt2@fm', { clearFields: ['transparency'] });
+    assert.ok(!cleared.mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data.includes('TRANSP'));
+
+    const bad = createMockedClientWithUpdateDelete(objects);
+    await assert.rejects(
+      () => bad.client.updateCalendarEvent('evt1@fm', { transparency: 'BUSY' as any }),
+      /Invalid transparency/
+    );
+  });
 
   it('updates only the title, preserving other fields', async () => {
     const ical = makeFullIcal('evt1@fm', 'Original Title', '20260401T100000Z', '20260401T110000Z', 'My description', 'Room A');
@@ -734,6 +876,23 @@ describe('parseAllICalProperties', () => {
     const results = parseAllICalProperties(vevent, 'ATTENDEE');
     assert.equal(results.length, 1);
     assert.equal(results[0], 'ATTENDEE:bar');
+  });
+
+  it('does not treat folded continuation lines that look like BEGIN/END as component boundaries', () => {
+    const vevent = [
+      'BEGIN:VEVENT',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'BEGIN:VALARM',
+      'ATTENDEE:mailto:alarm@example.com',
+      'END:VALARM',
+      'ATTENDEE:mailto:real@example.com',
+      'SUMMARY:Test',
+      'END:VEVENT',
+    ].join('\r\n');
+    const results = parseAllICalProperties(vevent, 'ATTENDEE');
+    assert.equal(results.length, 1);
+    assert.ok(results[0].includes('real@example.com'));
   });
 });
 
@@ -1259,6 +1418,11 @@ describe('quoteParamValue', () => {
     // Colon in result triggers DQUOTE quoting — that's correct
     assert.equal(quoteParamValue('Alice\r\nX-EVIL:payload'), '"Alice X-EVIL:payload"');
   });
+
+  it('strips non-newline control characters from CN values', () => {
+    assert.equal(quoteParamValue('Alice\u0000\u000bX-EVIL:1'), '"Alice  X-EVIL:1"');
+    assert.equal(quoteParamValue('Bob\u001b\u007f'), 'Bob  ');
+  });
 });
 
 describe('parseICalValue with CRLF and folded lines', () => {
@@ -1391,7 +1555,7 @@ describe('CalDAVCalendarClient.updateCalendarEvent (patch-based)', () => {
     const objects = [{ data: noAttendeeIcal, url: '/cal/solo.ics' }];
     const { client, mockDAVClient } = createMockedPatchClient(objects);
 
-    await client.updateCalendarEvent('solo@fm', { start: '2026-04-02T10:00:00Z' });
+    await client.updateCalendarEvent('solo@fm', { start: '2026-04-02T10:00:00Z', end: '2026-04-02T11:00:00Z' });
 
     const updatedData = mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
     assert.ok(updatedData.includes('SEQUENCE:0'));
@@ -1544,7 +1708,7 @@ describe('CalDAVCalendarClient.updateCalendarEvent (patch-based)', () => {
     const objects = [{ data: allDayIcal, url: '/cal/allday.ics' }];
     const { client, mockDAVClient } = createMockedPatchClient(objects);
 
-    await client.updateCalendarEvent('allday@fm', { start: '2026-04-05' });
+    await client.updateCalendarEvent('allday@fm', { start: '2026-04-05', end: '2026-04-06' });
 
     const updatedData = mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
     assert.ok(updatedData.includes('DTSTART;VALUE=DATE:20260405'));
@@ -1596,6 +1760,57 @@ describe('CalDAVCalendarClient.updateCalendarEvent (patch-based)', () => {
     );
   });
 
+  it('rejects a start-only update that would move DTSTART past the existing DTEND without writing', async () => {
+    // makeRichIcal: DTSTART 2026-04-01T10:00 Europe/Rome, DTEND 11:00.
+    // Moving start to 12:00 without an end would leave DTEND before DTSTART;
+    // Fastmail rejects that with 403, so we must fail locally before writing.
+    const ical = makeRichIcal('evtorder@fm');
+    const objects = [{ data: ical, url: '/cal/evtorder.ics' }];
+    const { client, mockDAVClient } = createMockedPatchClient(objects);
+
+    await assert.rejects(
+      () => client.updateCalendarEvent('evtorder@fm', { start: '2026-04-01T12:00:00' }),
+      /DTEND must occur after DTSTART/,
+    );
+    assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 0);
+  });
+
+  it('allows a start-only update that stays before the existing DTEND', async () => {
+    const ical = makeRichIcal('evtorder2@fm');
+    const objects = [{ data: ical, url: '/cal/evtorder2.ics' }];
+    const { client, mockDAVClient } = createMockedPatchClient(objects);
+
+    await client.updateCalendarEvent('evtorder2@fm', { start: '2026-04-01T10:30:00' });
+    assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 1);
+  });
+
+  it('accepts moving past the old end when a matching end is provided', async () => {
+    const ical = makeRichIcal('evtorder3@fm');
+    const objects = [{ data: ical, url: '/cal/evtorder3.ics' }];
+    const { client, mockDAVClient } = createMockedPatchClient(objects);
+
+    await client.updateCalendarEvent('evtorder3@fm', {
+      start: '2026-04-01T12:00:00',
+      end: '2026-04-01T13:00:00',
+    });
+    assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 1);
+  });
+
+  it('rejects both start and end supplied in reverse order (datetime)', async () => {
+    const ical = makeRichIcal('evtorder4@fm');
+    const objects = [{ data: ical, url: '/cal/evtorder4.ics' }];
+    const { client, mockDAVClient } = createMockedPatchClient(objects);
+
+    await assert.rejects(
+      () => client.updateCalendarEvent('evtorder4@fm', {
+        start: '2026-04-01T13:00:00Z',
+        end: '2026-04-01T12:00:00Z',
+      }),
+      /DTEND must occur after DTSTART/,
+    );
+    assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 0);
+  });
+
   it('throws when adding participants with non-email CalDAV username', async () => {
     const noOrganizerIcal = [
       'BEGIN:VCALENDAR',
@@ -1624,6 +1839,37 @@ describe('CalDAVCalendarClient.updateCalendarEvent (patch-based)', () => {
       }),
       /CalDAV username is not an email/
     );
+  });
+
+  it('rejects a CalDAV username with iCal-injection characters before writing', async () => {
+    const noOrganizerIcal = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:noorg3@fm',
+      'DTSTART:20260401T100000Z',
+      'DTEND:20260401T110000Z',
+      'SUMMARY:Simple Event',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const objects = [{ data: noOrganizerIcal, url: '/cal/noorg3.ics' }];
+    const client = new CalDAVCalendarClient({ username: 'test@fastmail.com\r\nX-INJECT:1', password: 'test' });
+    const mockDAVClient = {
+      login: mock.fn(async () => {}),
+      fetchCalendars: mock.fn(async () => [{ displayName: 'Personal', url: '/cal/personal/' }]),
+      fetchCalendarObjects: mock.fn(async () => objects),
+      updateCalendarObject: mock.fn(async () => ({})),
+    };
+    (client as any).client = mockDAVClient;
+
+    await assert.rejects(
+      () => client.updateCalendarEvent('noorg3@fm', {
+        participants: [{ email: 'alice@example.com' }],
+      }),
+      /CalDAV username is not an email/
+    );
+    assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 0);
+    assert.equal(objects[0].data, noOrganizerIcal);
   });
 
   it('adds ORGANIZER when adding participants to event with no existing ORGANIZER', async () => {
@@ -1737,7 +1983,7 @@ describe('CalDAVCalendarClient.updateCalendarEvent recurring events', () => {
     const ical = makeRecurringIcal([]); // No exceptions
     const { client, mockDAVClient } = createMockedRecurringClient(ical);
 
-    await client.updateCalendarEvent('recur@fm', { start: '2026-04-07T10:00:00Z' });
+    await client.updateCalendarEvent('recur@fm', { start: '2026-04-07T10:00:00Z', end: '2026-04-07T11:00:00Z' });
 
     assert.equal(mockDAVClient.updateCalendarObject.mock.calls.length, 1);
     const updatedData = mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
@@ -1767,6 +2013,7 @@ describe('CalDAVCalendarClient.updateCalendarEvent recurring events', () => {
     // the new Tuesday schedule
     await client.updateCalendarEvent('recur@fm', {
       start: '2026-04-07T10:00:00Z',
+      end: '2026-04-07T11:00:00Z',
       confirmRecurring: true,
     });
 
@@ -1805,6 +2052,7 @@ describe('CalDAVCalendarClient.updateCalendarEvent recurring events', () => {
 
     await client.updateCalendarEvent('recur@fm', {
       start: '2026-04-07T10:00:00Z',
+      end: '2026-04-07T11:00:00Z',
       confirmRecurring: true,
     });
 
@@ -1964,6 +2212,51 @@ describe('CalDAVCalendarClient.createCalendarEvent with participants', () => {
     const ical = mockDAVClient.createCalendarObject.mock.calls[0].arguments[0].iCalString;
     assert.ok(ical.endsWith('\r\n'));
   });
+
+  it('emits TRANSP only when requested, and rejects invalid values', async () => {
+    const base = {
+      calendarId: 'Personal',
+      title: 'Test',
+      start: '2026-04-07T14:00:00Z',
+      end: '2026-04-07T15:00:00Z',
+    };
+
+    const noTransp = createMockedCreateClient();
+    await noTransp.client.createCalendarEvent(base);
+    assert.ok(!noTransp.mockDAVClient.createCalendarObject.mock.calls[0].arguments[0].iCalString.includes('TRANSP'));
+
+    const transparent = createMockedCreateClient();
+    await transparent.client.createCalendarEvent({ ...base, transparency: 'TRANSPARENT' });
+    assert.ok(transparent.mockDAVClient.createCalendarObject.mock.calls[0].arguments[0].iCalString.includes('TRANSP:TRANSPARENT\r\n'));
+
+    const bad = createMockedCreateClient();
+    await assert.rejects(
+      () => bad.client.createCalendarEvent({ ...base, transparency: 'TRANSPARENT\r\nSUMMARY:injected' as any }),
+      /Invalid transparency/
+    );
+  });
+
+  it('tags local start/end with the requested TZID and rejects bad zones', async () => {
+    const base = { calendarId: 'Personal', title: 'Test', start: '2026-04-07T09:00:00', end: '2026-04-07T10:00:00' };
+
+    const zoned = createMockedCreateClient();
+    await zoned.client.createCalendarEvent({ ...base, timeZone: 'europe/london' });
+    const ical = zoned.mockDAVClient.createCalendarObject.mock.calls[0].arguments[0].iCalString;
+    assert.ok(ical.includes('DTSTART;TZID=Europe/London:20260407T090000\r\n'), 'canonical TZID on DTSTART');
+    assert.ok(ical.includes('DTEND;TZID=Europe/London:20260407T100000\r\n'), 'canonical TZID on DTEND');
+
+    const allDay = createMockedCreateClient();
+    await allDay.client.createCalendarEvent({ ...base, start: '2026-04-07', end: '2026-04-08', timeZone: 'Europe/London' });
+    assert.ok(allDay.mockDAVClient.createCalendarObject.mock.calls[0].arguments[0].iCalString.includes('DTSTART;VALUE=DATE:20260407'));
+
+    for (const timeZone of ['Bogus/Zone', '+01:00', 'Europe/London\r\nSUMMARY:injected']) {
+      await assert.rejects(() => createMockedCreateClient().client.createCalendarEvent({ ...base, timeZone }), /Invalid timeZone/);
+    }
+    await assert.rejects(
+      () => createMockedCreateClient().client.createCalendarEvent({ ...base, start: '2026-04-07T09:00:00Z', timeZone: 'Europe/London' }),
+      /timeZone requires a local time/
+    );
+  });
 });
 
 describe('CRLF vs LF line ending preservation', () => {
@@ -2076,7 +2369,7 @@ describe('Additional plan-required updateCalendarEvent tests', () => {
     const ical = makeRichIcal('seqstart@fm');
     const { client, mockDAVClient } = createMockedClient([{ data: ical, url: '/cal/seqstart.ics' }]);
 
-    await client.updateCalendarEvent('seqstart@fm', { start: '2026-04-02T10:00:00' });
+    await client.updateCalendarEvent('seqstart@fm', { start: '2026-04-02T10:00:00', end: '2026-04-02T11:00:00' });
 
     const updatedData = mockDAVClient.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
     assert.ok(updatedData.includes('SEQUENCE:3'));
@@ -2327,6 +2620,183 @@ describe('removeOrphanedVTimezones quoted/folded references', () => {
   });
 });
 
+// ---------- folded continuation lines are not structural component boundaries ----------
+
+describe('caldav helpers ignore folded BEGIN/END text', () => {
+  it('extractVEvent does not end at a folded END:VEVENT', () => {
+    const ical = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'SUMMARY:After folded end',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const vevent = extractVEvent(ical);
+    assert.ok(vevent);
+    assert.ok(vevent.includes('SUMMARY:After folded end'));
+    assert.ok(vevent.includes(' END:VEVENT'));
+    assert.ok(vevent.endsWith('END:VEVENT'));
+  });
+
+  it('replaceICalProperty ignores folded boundaries when replacing and inserting', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      ' BEGIN:VALARM',
+      'SUMMARY:Original',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:u2',
+      'SUMMARY:Second',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+
+    const replaced = replaceICalProperty(data, 'SUMMARY', 'SUMMARY:Updated');
+    assert.ok(replaced.includes('SUMMARY:Updated'));
+    assert.ok(!replaced.includes('SUMMARY:Original'));
+    assert.ok(replaced.includes('SUMMARY:Second'));
+
+    const inserted = replaceICalProperty(data, 'LOCATION', 'LOCATION:Room A');
+    const lines = inserted.split('\n');
+    const locIdx = lines.indexOf('LOCATION:Room A');
+    assert.ok(locIdx > lines.indexOf('SUMMARY:Original'));
+    assert.equal(lines[locIdx + 1], 'END:VEVENT');
+    assert.equal(lines[lines.length - 2], 'END:VEVENT');
+    assert.equal(lines[lines.length - 1], 'END:VCALENDAR');
+  });
+
+  it('removeAllICalProperties ignores folded boundaries when removing', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'ATTENDEE:mailto:real@example.com',
+      'BEGIN:VALARM',
+      'ATTENDEE:mailto:alarm@example.com',
+      'END:VALARM',
+      'SUMMARY:Keep',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const result = removeAllICalProperties(data, 'ATTENDEE');
+    assert.ok(!result.includes('real@example.com'));
+    assert.ok(result.includes('alarm@example.com'));
+    assert.ok(result.includes('SUMMARY:Keep'));
+    assert.ok(result.includes(' END:VEVENT'));
+
+    const foldedBegin = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' BEGIN:VALARM',
+      'ATTENDEE:mailto:real@example.com',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const second = removeAllICalProperties(foldedBegin, 'ATTENDEE');
+    assert.ok(!second.includes('real@example.com'));
+  });
+
+  it('insertBeforeEndVEvent ignores folded boundaries and inserts before the real END:VEVENT', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      ' BEGIN:VALARM',
+      'SUMMARY:Original',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const out = insertBeforeEndVEvent(data, 'LOCATION:Room A');
+    const lines = out.split('\n');
+    const locIdx = lines.indexOf('LOCATION:Room A');
+    assert.ok(locIdx > lines.indexOf('SUMMARY:Original'));
+    assert.equal(lines[locIdx + 1], 'END:VEVENT');
+    assert.ok(lines.includes(' END:VEVENT'));
+    assert.ok(lines.includes(' BEGIN:VALARM'));
+  });
+
+  it('removeOrphanedVTimezones does not treat folded VTIMEZONE text as block boundaries', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VTIMEZONE',
+      'TZID:Europe/Rome',
+      'END:VTIMEZONE',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' BEGIN:VTIMEZONE',
+      'DTSTART;TZID=Europe/Rome:20260320T093000',
+      ' END:VTIMEZONE',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const out = removeOrphanedVTimezones(data);
+    assert.ok(out.includes('BEGIN:VTIMEZONE'));
+    assert.ok(out.includes('TZID:Europe/Rome'));
+  });
+
+  it('removeExceptionVEvents does not end an exception block at a folded END:VEVENT', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:rec@fm',
+      'DTSTART:20260401T100000Z',
+      'RRULE:FREQ=WEEKLY',
+      'SUMMARY:Master',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:rec@fm',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'RECURRENCE-ID:20260408T100000Z',
+      'SUMMARY:Exception 1',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const result = removeExceptionVEvents(data, [new Date('2026-04-08T10:00:00Z')]);
+    assert.ok(!result.includes('Exception 1'));
+    assert.ok(result.includes('SUMMARY:Master'));
+  });
+
+  it('normalizeMasterVEventFirst handles folded END:VEVENT text inside the exception', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'DESCRIPTION:Notes below',
+      ' END:VEVENT',
+      'RECURRENCE-ID:20260327T093000Z',
+      'SUMMARY:Moved instance',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:u1',
+      'RRULE:FREQ=WEEKLY',
+      'SUMMARY:Weekly',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\n');
+    const out = normalizeMasterVEventFirst(data);
+    const first = extractVEvent(out) || '';
+    assert.ok(/^RRULE/m.test(first), 'master should now be first');
+    assert.ok(out.includes('Moved instance'));
+    assert.ok(out.includes(' END:VEVENT'));
+    assert.equal(out.split('\n').length, data.split('\n').length);
+  });
+});
+
 // ---------- v1.11.1 security fixes ----------
 
 describe('updateCalendarEvent — rrule DoS guard', () => {
@@ -2358,9 +2828,32 @@ describe('updateCalendarEvent — rrule DoS guard', () => {
     ].join('\r\n');
     const client = mockClient(ical);
     const started = Date.now();
-    await client.updateCalendarEvent('dos@fm', { start: '2026-01-01T10:00:00Z', confirmRecurring: true });
+    await client.updateCalendarEvent('dos@fm', { start: '2026-01-01T10:00:00Z', end: '2026-01-01T11:00:00Z', confirmRecurring: true });
     // Should return promptly, not spin. Generous bound to avoid flakiness.
     assert.ok(Date.now() - started < 3000, 'guard should prevent unbounded rrule expansion');
+    const written = (client as any).client.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
+    assert.ok(written.includes('Far exception'), 'exception must be preserved, not pruned');
+  });
+
+  it('skips pruning when a coarse RRULE anchored in the past exceeds the work budget', async () => {
+    // FREQ=DAILY from 1900 to a 2099 exception is ~72k iterations per
+    // exception. With only end changed, DTSTART stays 1900, so the budget
+    // guard must skip selective pruning (best effort: no deletion).
+    const ical = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//t//t//EN',
+      'BEGIN:VEVENT', 'UID:dailydos@fm', 'DTSTAMP:20260101T000000Z',
+      'DTSTART:19000101T090000Z', 'DTEND:19000101T093000Z',
+      'RRULE:FREQ=DAILY;INTERVAL=1', 'SUMMARY:Ancient',
+      'END:VEVENT',
+      'BEGIN:VEVENT', 'UID:dailydos@fm', 'RECURRENCE-ID:20990101T090000Z',
+      'DTSTART:20990101T090000Z', 'DTEND:20990101T093000Z', 'SUMMARY:Far exception',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const client = mockClient(ical);
+    const started = Date.now();
+    await client.updateCalendarEvent('dailydos@fm', { end: '2026-01-01T10:30:00Z', confirmRecurring: true });
+    assert.ok(Date.now() - started < 3000, 'budget guard should prevent unbounded rrule expansion');
     const written = (client as any).client.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
     assert.ok(written.includes('Far exception'), 'exception must be preserved, not pruned');
   });
@@ -2405,6 +2898,31 @@ describe('CalDAV write status checking (assertDavOk)', () => {
     const client = mockClientWithStatus(204);
     await client.updateCalendarEvent('s@fm', { title: 'X' });
   });
+
+  it('includes the server responsedescription when a write is rejected', async () => {
+    const ical = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//t//t//EN',
+      'BEGIN:VEVENT', 'UID:s@fm', 'DTSTAMP:20260101T000000Z',
+      'DTSTART:20260101T090000Z', 'DTEND:20260101T093000Z', 'SUMMARY:S',
+      'END:VEVENT', 'END:VCALENDAR',
+    ].join('\r\n');
+    const client = new CalDAVCalendarClient({ username: 'test@fastmail.com', password: 'test' });
+    (client as any).client = {
+      login: mock.fn(async () => {}),
+      fetchCalendars: mock.fn(async () => [{ displayName: 'Personal', url: '/cal/personal/' }]),
+      fetchCalendarObjects: mock.fn(async () => [{ data: ical, url: '/cal/s.ics' }]),
+      updateCalendarObject: mock.fn(async () => ({
+        status: 403,
+        ok: false,
+        statusText: 'Forbidden',
+        text: async () => '<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><C:valid-calendar-data/><D:responsedescription>DTEND must occur after DTSTART</D:responsedescription></D:error>',
+      })),
+    };
+    await assert.rejects(
+      () => client.updateCalendarEvent('s@fm', { title: 'X' }),
+      /Failed to update calendar event: server returned 403 Forbidden — DTEND must occur after DTSTART/,
+    );
+  });
 });
 
 describe('resolveDisplayName', () => {
@@ -2415,7 +2933,78 @@ describe('resolveDisplayName', () => {
     assert.equal(resolveDisplayName(undefined, 'fb'), 'fb');
     assert.equal(resolveDisplayName('   ', 'fb'), 'fb');
   });
-  it('falls back on an unresolved DXT config placeholder', () => {
+  it('falls back on an unresolved bundle config placeholder', () => {
     assert.equal(resolveDisplayName('${user_config.fastmail_caldav_display_name}', 'fb'), 'fb');
+  });
+});
+
+
+describe('recurring guards: RDATE and exception-first ordering', () => {
+  function makeClientWithIcal(ical: string) {
+    const client = new CalDAVCalendarClient({ username: 'test@fastmail.com', password: 'test' });
+    const obj = { url: '/cal/recur.ics', data: ical, etag: '"r1"' };
+    const dav = {
+      login: mock.fn(async () => {}),
+      fetchCalendars: mock.fn(async () => [{ displayName: 'Personal', url: '/cal/personal/' }]),
+      fetchCalendarObjects: mock.fn(async () => [obj]),
+      updateCalendarObject: mock.fn(async () => ({ status: 207 })),
+      deleteCalendarObject: mock.fn(async () => ({ status: 204 })),
+    };
+    (client as any).client = dav;
+    return { client, dav };
+  }
+
+  const exceptionFirst = (recurrenceLine: string) => [
+    'BEGIN:VCALENDAR', 'VERSION:2.0',
+    'BEGIN:VEVENT', 'UID:ef@fm', 'RECURRENCE-ID:20260413T100000Z',
+    'DTSTART:20260413T110000Z', 'DTEND:20260413T120000Z', 'SUMMARY:Moved instance',
+    'END:VEVENT',
+    'BEGIN:VEVENT', 'UID:ef@fm', 'DTSTART:20260406T100000Z', 'DTEND:20260406T110000Z',
+    recurrenceLine, 'SUMMARY:Master event',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+
+  for (const recurrenceLine of ['RDATE:20260413T100000Z', 'RRULE:FREQ=WEEKLY;COUNT=10']) {
+    it(`delete requires confirmRecurring for exception-first ${recurrenceLine.split(':')[0]} resources`, async () => {
+      const { client, dav } = makeClientWithIcal(exceptionFirst(recurrenceLine));
+      await assert.rejects(() => client.deleteCalendarEvent('ef@fm'), /confirmRecurring/);
+      assert.equal(dav.deleteCalendarObject.mock.callCount(), 0);
+      await client.deleteCalendarEvent('ef@fm', true);
+      assert.equal(dav.deleteCalendarObject.mock.callCount(), 1);
+    });
+  }
+
+  it('delete requires confirmRecurring for an RDATE-only recurrence', async () => {
+    const ical = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0',
+      'BEGIN:VEVENT', 'UID:rdate@fm', 'DTSTART:20260406T100000Z', 'DTEND:20260406T110000Z',
+      'RDATE:20260413T100000Z', 'SUMMARY:RDATE series',
+      'END:VEVENT', 'END:VCALENDAR',
+    ].join('\r\n');
+    const { client, dav } = makeClientWithIcal(ical);
+    await assert.rejects(() => client.deleteCalendarEvent('rdate@fm'), /confirmRecurring/);
+    assert.equal(dav.deleteCalendarObject.mock.callCount(), 0);
+  });
+
+  it('update patches the master VEVENT when an exception appears first', async () => {
+    const { client, dav } = makeClientWithIcal(exceptionFirst('RRULE:FREQ=WEEKLY;COUNT=10'));
+    await client.updateCalendarEvent('ef@fm', { title: 'Updated master' });
+    const written = dav.updateCalendarObject.mock.calls[0].arguments[0].calendarObject.data;
+    assert.match(written, /SUMMARY:Updated master/);
+    assert.match(written, /SUMMARY:Moved instance/);
+  });
+
+  it('update treats an RDATE-only series with exceptions as recurring and requires confirmRecurring on time change', async () => {
+    const { client, dav } = makeClientWithIcal(exceptionFirst('RDATE:20260413T100000Z'));
+    await assert.rejects(
+      () => client.updateCalendarEvent('ef@fm', { start: '2026-04-07T10:00:00Z', end: '2026-04-07T11:00:00Z' }),
+      /confirmRecurring/,
+    );
+    assert.equal(dav.updateCalendarObject.mock.callCount(), 0);
+    await client.updateCalendarEvent('ef@fm', {
+      start: '2026-04-07T10:00:00Z', end: '2026-04-07T11:00:00Z', confirmRecurring: true,
+    });
+    assert.equal(dav.updateCalendarObject.mock.callCount(), 1);
   });
 });

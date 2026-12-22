@@ -166,8 +166,9 @@ describe('selectors and safety gates', () => {
     } });
     assert.deepEqual(h.calls[0].args.filter, { operator: 'AND', conditions: [
       { text: 'body', from: 'user@example.com', to: 'user@example.com', subject: 'subject', hasAttachment: false,
-        after: '2026-01-01T00:00:00Z', before: '2026-09-12T00:00:00Z', inMailboxOtherThan: ['mb-3'] },
+        after: '2026-01-01T00:00:00Z', before: '2026-09-12T00:00:00Z' },
       { inMailbox: 'mb-1' }, { inMailbox: 'mb-2' }, { notKeyword: '$seen' }, { hasKeyword: '$flagged' },
+      { operator: 'NOT', conditions: [{ inMailbox: 'mb-3' }] },
     ] });
   });
 

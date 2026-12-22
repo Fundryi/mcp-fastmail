@@ -84,7 +84,13 @@ What the server refuses and how writes are gated:
   to that file. `bulk_update_mailboxes` previews, with no threshold or undo.
 - `empty_mailbox`, `delete_mailbox`, `merge_mailbox`, a Sieve overwrite or
   activation, and a one-click `unsubscribe` refuse until `confirm: true`.
-- Contact and calendar deletes have no confirm gate (upstream behaviour).
+- `FASTMAIL_REQUIRE_CONFIRM=1` makes every send, delete and file overwrite
+  refuse until `confirm: true`. A fork tool joins through `confirmAction` plus
+  its name in `CONFIRM_GATED_TOOLS` (`src/tool-policy.ts`). Without the setting,
+  contact and calendar deletes have no confirm gate (upstream behaviour);
+  deleting a whole event series always needs `confirmRecurring: true`.
+- A send checks everything that can refuse before it writes anything, so a
+  refused send leaves no draft and no new sending identity behind.
 
 ### Safe writes
 
@@ -120,9 +126,8 @@ feed https://www.fastmail.com/blog/feed.xml.
   back down.
 - Every dependency on its latest release, checked on the day with
   `npm outdated`.
-- Exception: `.github/workflows/build-dxt.yml` keeps upstream's Node 22. The
-  workflow is disabled in this fork, and leaving the vendor file untouched
-  keeps merges clean.
+- Exception: `manifest.json` keeps upstream's Node floor, so the vendor file
+  merges cleanly.
 
 ## MCP protocol and SDK
 
@@ -130,11 +135,8 @@ The server speaks MCP 2026-07-28 (stateless, no `initialize`) and the older
 revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
 
 - Use `@modelcontextprotocol/server` and `@modelcontextprotocol/client`. Never
-  add `@modelcontextprotocol/sdk`; v1 cannot speak 2026-07-28. Upstream may
-  still be on v1, so port its imports on merge.
-- `src/index.ts` imports `ProtocolError` and `ProtocolErrorCode` as `McpError`
-  and `ErrorCode`. The aliases keep upstream's body unchanged, so merges stay
-  small.
+  add `@modelcontextprotocol/sdk`; v1 cannot speak 2026-07-28. Upstream is on
+  v2 too, but with one `Server` object on the 2025 handshake; keep ours.
 - `serveStdio(buildServer)` may build more than one server per process (a
   probe it throws away, then the real one). Keep state at module level, never
   on the server object.
@@ -147,14 +149,17 @@ revisions 2024-10-07 to 2025-11-25, on one stdio command. That needs SDK v2.
   tool name is a protocol error (-32602).
   A tool throws; it does not build its own error result.
 - A fork tool's `write` flag drives `FASTMAIL_READ_ONLY` and the
-  `readOnlyHint` annotation. An upstream write tool goes in `UPSTREAM_WRITE`.
-  A wrong flag tells hosts a write is safe.
+  `readOnlyHint` annotation. A tool in upstream's `TOOL_ANNOTATIONS` gets all
+  four hints from there instead. An upstream write tool also goes in
+  `UPSTREAM_WRITE`. A wrong flag tells hosts a write is safe.
+- The server refuses a parameter the tool's schema does not declare, and a
+  boolean that is not true or false. Declare every argument a handler reads.
 - `npm run docs:tools` connects with `versionNegotiation: 'auto'`, so a docs
   run is also a live check of the 2026-07-28 path.
 - The server serves the repo's `skills/` folder through the Skills extension
   (`io.modelcontextprotocol/skills`, SDK `ext/skills`, wired in
-  `src/fork/skills.ts`). That is why `buildServer` makes an `McpServer` and
-  sets the raw tool handlers on `server.server`. Everything in `skills/` is
+  `src/fork/skills.ts` and passed as `extensions`). That is why `buildServer`
+  makes an `McpServer` and sets the raw tool handlers on `server.server`. Everything in `skills/` is
   published to every client, so it holds public-safe method only; account
   facts stay in the owner's private skill copy outside the repo. A skill that
   fails to load is skipped with a stderr line; the tools keep working.
@@ -185,11 +190,9 @@ live in `src/fork/index.test.ts`.
 Anything that touches the network needs a live smoke run against a real account
 before it is called done. Say plainly which of the two actually happened.
 
-On Windows without symlink rights, 3 upstream tests fail with
-`EPERM ... syscall: 'symlink'`: `safeWritePath (symlink escapes)` twice in
-`src/jmap-client.test.ts` and `validateReadPath` once in
-`src/jmap-client-extra.test.ts`. Creating a symlink needs Developer Mode or an
-elevated shell. They pass on Linux and in CI. Everything else must be green.
+On Windows without symlink rights, the upstream tests that create a symlink
+fail with `EPERM ... syscall: 'symlink'`. Creating one needs Developer Mode or
+an elevated shell. They pass on Linux and in CI. Everything else must be green.
 
 ## Agent texts are part of every change
 
@@ -207,7 +210,7 @@ Every change runs the mcp-blueprint change workflow.
 | Agent index | `llms.txt` | hand-written | ours | name guard |
 | README, docs | `README.md`, `docs/REMOTE-FILES.md`, `docs/UPSTREAM-README.md` (vendor copy) | hand-written | mixed, ours | name guard |
 | Settings and config samples | `.env.example`, `.mcp.json.example` | hand-written | ours | secret scan |
-| Package metadata | `package.json`, `manifest.json`, `.dxtignore` | hand-written | mixed, vendor | packaging-exclusion check in the skill test |
+| Package metadata | `package.json`, `manifest.json`, `.mcpbignore` | hand-written | mixed, vendor | packaging-exclusion check in the skill test |
 | Rules | `AGENTS.md`, `CLAUDE.md` stub, `CONTRIBUTING.md` (vendor, human setup) | hand-written | ours, vendor | none |
 | Outside the repo | the owner's private Fastmail skill, KB project notes, the harness MCP entry | hand-written | owner | none |
 
@@ -227,9 +230,13 @@ Every change runs the mcp-blueprint change workflow.
 
 Upstream ships release automation. In our repo it cut a `v1.13.4` tag and a
 release at the wrong commit, which then fought with upstream's real tag on
-every pull. **Build and Release DXT** and **Create Tag** are disabled on
-GitHub, as a switch rather than a file edit, so upstream merges stay clean.
+every pull. **Create Tag** is disabled on GitHub, as a switch rather than a file
+edit. `.github/workflows/build-mcpb.yml` is left out of this repo: it publishes a
+release on the first push to main whose version has no tag on origin, and origin
+has no tags. Leave it out on every merge.
 `test`, `Secret & PII scan` and `npx smoke` stay on.
+
+`gh` resolves this checkout to upstream. Pass `-R Fundryi/mcp-fastmail`.
 
 - `test` (`.github/workflows/test.yml`): on Node 26, `npm ci`, `npm run build`,
   `npm test`, then `npm run docs:check`.

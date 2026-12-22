@@ -1,4 +1,5 @@
 import type { JmapClient } from '../jmap-client.js';
+import { noRedirectFetch } from '../safe-fetch.js';
 import { type ForkTool, JmapError, RefusedError, assertSet, jmap, jmapBatch, requireConfirm, requireString, using } from './core.js';
 
 const MASKED = 'https://www.fastmail.com/dev/maskedemail';
@@ -13,14 +14,20 @@ const identityProperties = { name: string, email: string, replyTo: addresses, bc
 const vacationProperties = { isEnabled: boolean, fromDate: { ...nullableString, format: 'date-time' },
   toDate: { ...nullableString, format: 'date-time' }, subject: nullableString, textBody: nullableString, htmlBody: nullableString };
 const maskedProperties = { state: { type: 'string', enum: ['enabled', 'disabled', 'deleted'] }, description: string, forDomain: string };
-const capabilityHelp = ' Refuses unavailable capabilities with the likely missing API token scope.';
+const scopeHelp = ' Refuses when the API token has no scope for it, and names the scope.';
+const noTokenHelp = ' Fastmail API tokens cannot reach this today, so it refuses unless get_session lists the capability; a new token does not help.';
+
+/** Capabilities a Fastmail API token offers as a scope. The rest exist only in the web app or for OAuth clients. */
+const TOKEN_SCOPES = new Set([...using('mail', 'submission', 'contacts').slice(1), MASKED]);
 
 async function capabilities(client: JmapClient, ...caps: string[]) {
   const session = await client.getSession();
   for (const uri of using(...caps).slice(1)) {
-    if (!Object.hasOwn(session.capabilities, uri)) {
-      throw new RefusedError(`Missing capability ${uri}; the API token likely lacks scope ${uri}. Check token permissions and server support.`, { capability: uri, likelyMissingScope: uri });
+    if (Object.hasOwn(session.capabilities, uri)) continue;
+    if (TOKEN_SCOPES.has(uri)) {
+      throw new RefusedError(`Missing capability ${uri}; the API token likely lacks that scope. Create a token that has it.`, { capability: uri, likelyMissingScope: uri });
     }
+    throw new RefusedError(`Missing capability ${uri}. Fastmail does not offer it for API tokens, so a new token will not help; use the Fastmail web app.`, { capability: uri });
   }
   return session;
 }
@@ -118,7 +125,7 @@ export const tools: ForkTool[] = [
     async run(_args, { client }) {
       // The client keeps auth private; the session URL and headers are the only things needed here.
       const auth = (client as any).auth;
-      const res = await fetch(auth.getSessionUrl(), { headers: auth.getAuthHeaders() });
+      const res = await noRedirectFetch(auth.getSessionUrl(), { headers: auth.getAuthHeaders(), signal: AbortSignal.timeout(30_000) });
       if (!res.ok) throw new JmapError('sessionFailed', `${res.status} ${res.statusText}`);
       const s: any = await res.json();
       const accounts: Record<string, any> = {};
@@ -129,7 +136,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'list_sieve_scripts', description: 'List all Sieve scripts as id, name, isActive, and blobId.' + capabilityHelp,
+    def: { name: 'list_sieve_scripts', description: 'List all Sieve scripts as id, name, isActive, and blobId.' + noTokenHelp,
       inputSchema: { type: 'object', properties: {}, required: [] } },
     write: false,
     async run(_args, { client }) {
@@ -138,7 +145,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'get_sieve_script', description: 'Get script metadata and full content by id or active: true (exactly one). Refuses a missing script.' + capabilityHelp,
+    def: { name: 'get_sieve_script', description: 'Get script metadata and full content by id or active: true (exactly one). Refuses a missing script.' + noTokenHelp,
       inputSchema: { type: 'object', properties: { id: string, active: boolean }, required: [] } },
     write: false,
     async run(args, { client }) {
@@ -154,7 +161,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'validate_sieve', description: 'Validate Sieve content and return { valid, error }. Uploads a temporary blob for RFC validation, without creating or activating a script.' + capabilityHelp,
+    def: { name: 'validate_sieve', description: 'Validate Sieve content and return { valid, error }. Uploads a temporary blob for RFC validation, without creating or activating a script.' + noTokenHelp,
       inputSchema: { type: 'object', properties: { content: string }, required: ['content'] } },
     write: true,
     async run(args, { client }) {
@@ -164,7 +171,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'set_sieve_script', description: 'Create or overwrite a named Sieve script. Defaults to name mcp and activate false. Overwriting or activating requires confirm: true. Reads a complete active-script backup before writing and returns stored id/name/isActive plus previousActive { id, name, content }, or null. dryRun uploads a temporary blob and validates only, returning the proposed action and confirmation requirement. Updating an already active script leaves it active. Refuses an unreadable backup or a concurrent script change. Fastmail keeps the rules from its web UI as generated blocks inside the active script: read it first with get_sieve_script and keep those blocks byte for byte, or the UI rules break.' + capabilityHelp,
+    def: { name: 'set_sieve_script', description: 'Create or overwrite a named Sieve script. Defaults to name mcp and activate false. Overwriting or activating requires confirm: true. Reads a complete active-script backup before writing and returns stored id/name/isActive plus previousActive { id, name, content }, or null. dryRun uploads a temporary blob and validates only, returning the proposed action and confirmation requirement. Updating an already active script leaves it active. Refuses an unreadable backup or a concurrent script change. Fastmail keeps the rules from its web UI as generated blocks inside the active script: read it first with get_sieve_script and keep those blocks byte for byte, or the UI rules break.' + noTokenHelp,
       inputSchema: { type: 'object', properties: { content: string, name: { ...string, default: 'mcp' }, activate: { ...boolean, default: false }, confirm: boolean, dryRun: boolean }, required: ['content'] } },
     write: true,
     async run(args, { client }) {
@@ -196,7 +203,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'create_identity', description: 'Create a sending identity with name, email, and optional replyTo/bcc address arrays and signatures. Returns the re-fetched identity; server restrictions on identity creation still apply.' + capabilityHelp,
+    def: { name: 'create_identity', description: 'Create a sending identity with name, email, and optional replyTo/bcc address arrays and signatures. Returns the re-fetched identity; server restrictions on identity creation still apply.' + scopeHelp,
       inputSchema: { type: 'object', properties: identityProperties, required: ['name', 'email'] } },
     write: true,
     async run(args, { client }) {
@@ -208,7 +215,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'update_identity', description: 'Patch only supplied identity fields and return the re-fetched identity. Refuses an empty patch. Server restrictions on editable identity fields still apply.' + capabilityHelp,
+    def: { name: 'update_identity', description: 'Patch only supplied identity fields and return the re-fetched identity. Refuses an empty patch. Server restrictions on editable identity fields still apply.' + scopeHelp,
       inputSchema: { type: 'object', properties: { identityId: string, ...identityProperties }, required: ['identityId'] } },
     write: true,
     async run(args, { client }) {
@@ -220,7 +227,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'get_vacation_response', description: 'Return the vacation-response singleton and its current settings.' + capabilityHelp,
+    def: { name: 'get_vacation_response', description: 'Return the vacation-response singleton and its current settings.' + noTokenHelp,
       inputSchema: { type: 'object', properties: {}, required: [] } },
     write: false,
     async run(_args, { client }) {
@@ -229,7 +236,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'set_vacation_response', description: 'Patch only supplied vacation settings on singleton and return the re-fetched response. Use null to clear dates or text fields. Refuses an empty patch.' + capabilityHelp,
+    def: { name: 'set_vacation_response', description: 'Patch only supplied vacation settings on singleton and return the re-fetched response. Use null to clear dates or text fields. Refuses an empty patch.' + noTokenHelp,
       inputSchema: { type: 'object', properties: vacationProperties, required: [] } },
     write: true,
     async run(args, { client }) {
@@ -239,7 +246,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'get_quota', description: 'Return all account quota records, including usage and server limits.' + capabilityHelp,
+    def: { name: 'get_quota', description: 'Return all account quota records, including usage and server limits.' + noTokenHelp,
       inputSchema: { type: 'object', properties: {}, required: [] } },
     write: false,
     async run(_args, { client }) {
@@ -248,7 +255,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'list_masked_emails', description: 'List masked email records from the masked-email primary account. Refuses a missing primary account.' + capabilityHelp,
+    def: { name: 'list_masked_emails', description: 'List masked email records from the masked-email primary account. Refuses a missing primary account.' + scopeHelp,
       inputSchema: { type: 'object', properties: {}, required: [] } },
     write: false,
     async run(_args, { client }) {
@@ -257,7 +264,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'create_masked_email', description: 'Create a masked address and return its re-fetched record. state defaults to enabled. forDomain is the site using the address, not the generated email domain; emailPrefix requests the generated local-part prefix. Uses the masked-email primary account and refuses if it is missing.' + capabilityHelp,
+    def: { name: 'create_masked_email', description: 'Create a masked address and return its re-fetched record. state defaults to enabled. forDomain is the site using the address, not the generated email domain; emailPrefix requests the generated local-part prefix. Uses the masked-email primary account and refuses if it is missing.' + scopeHelp,
       inputSchema: { type: 'object', properties: { ...maskedProperties, state: { ...maskedProperties.state, default: 'enabled' }, emailPrefix: string }, required: [] } },
     write: true,
     async run(args, { client }) {
@@ -267,7 +274,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'update_masked_email', description: 'Patch supplied state, description, or forDomain and return the re-fetched masked address. enabled receives normally; disabled sends new mail to Trash; deleted bounces new mail. Does not destroy the record. Refuses an empty patch or missing masked-email primary account.' + capabilityHelp,
+    def: { name: 'update_masked_email', description: 'Patch supplied state, description, or forDomain and return the re-fetched masked address. enabled receives normally; disabled sends new mail to Trash; deleted bounces new mail. Does not destroy the record. Refuses an empty patch or missing masked-email primary account.' + scopeHelp,
       inputSchema: { type: 'object', properties: { id: string, ...maskedProperties }, required: ['id'] } },
     write: true,
     async run(args, { client }) {
@@ -320,7 +327,7 @@ export const tools: ForkTool[] = [
     },
   },
   {
-    def: { name: 'list_aliases_with_usage', description: 'Return each identity with mailCount and lastReceivedAt (null if none found), using one batched set of recipient Email/query calls. Counts are mail matching the identity email in To, not delivery logs. Refuses more than 100 identities.' + capabilityHelp,
+    def: { name: 'list_aliases_with_usage', description: 'Return each identity with mailCount and lastReceivedAt (null if none found), using one batched set of recipient Email/query calls. Counts are mail matching the identity email in To, not delivery logs. Refuses more than 100 identities.' + scopeHelp,
       inputSchema: { type: 'object', properties: {}, required: [] } },
     write: false,
     async run(_args, { client }) {

@@ -145,18 +145,22 @@ describe('import_email', () => {
     const dir = await mkdtemp(join(tmpdir(), 'ops-'));
     const file = join(dir, 'm.eml');
     await writeFile(file, 'Subject: hi\r\n\r\nbody');
+    const before = process.env.FASTMAIL_DOWNLOAD_DIR;
+    process.env.FASTMAIL_DOWNLOAD_DIR = dir;
     try {
       const { client, calls } = makeClient((method, args) => {
         if (method === 'Email/import') return { created: { i1: { id: 'e9', blobId: args.emails.i1.blobId, threadId: 't9', size: 20 } } };
         throw new Error(method);
       });
       const upload = mock.method(client, 'uploadBlob', async (buf: Buffer, type: string) => ({ blobId: 'b1', type, size: buf.length }));
-      const r: any = await run('import_email', { localPath: 'm.eml', mailboxId: 'mb-1', downloadDir: dir, receivedAt: '2026-01-01T00:00:00Z' }, client);
+      const r: any = await run('import_email', { localPath: 'm.eml', mailboxId: 'mb-1', receivedAt: '2026-01-01T00:00:00Z' }, client);
       assert.equal(upload.mock.calls[0].arguments[1], 'message/rfc822');
       assert.equal(calls[0][0], 'Email/import');
       assert.deepEqual(calls[0][1].emails, { i1: { blobId: 'b1', mailboxIds: { 'mb-1': true }, keywords: { $seen: true }, receivedAt: '2026-01-01T00:00:00Z' } });
       assert.deepEqual(r, { id: 'e9', blobId: 'b1', threadId: 't9', size: 20 });
     } finally {
+      if (before === undefined) delete process.env.FASTMAIL_DOWNLOAD_DIR;
+      else process.env.FASTMAIL_DOWNLOAD_DIR = before;
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -291,6 +295,14 @@ describe('list_attachments', () => {
     assert.deepEqual(r.attachments.map((a: any) => a.attachmentId), ['2', '4']);
     assert.equal(r.attachments[0].emailId, 'e1');
     assert.equal(r.attachments[0].name, 'invoice.pdf');
+  });
+
+  it('refuses an unknown filter field and an unclear boolean', async () => {
+    const { client, calls } = makeClient(handler);
+    for (const filter of [{ bogus: 1 }, { isUnread: 'maybe' }]) {
+      await assert.rejects(run('list_attachments', { filter }, client), /Unknown filter field: bogus|expected true or false/);
+    }
+    assert.equal(calls.length, 0);
   });
 
   it('filters by type, size, name and includeInline', async () => {

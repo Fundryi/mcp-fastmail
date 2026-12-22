@@ -16,7 +16,7 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const REPORT = join(ROOT, "UPSTREAM-UPDATE.md");
 
 // Upstream files this fork edited. Additive lines only, but a conflict can still land here.
-const FORK_TOUCHED = [".github/dependabot.yml", ".github/workflows/npx-smoke.yml", ".github/workflows/test.yml", ".gitignore", "README.md", "package.json", "package-lock.json", "src/index.ts", "src/jmap-client-extra.test.ts", "src/jmap-client.test.ts", "src/jmap-client.ts"];
+const FORK_TOUCHED = [".github/dependabot.yml", ".github/workflows/build-mcpb.yml", ".github/workflows/npx-smoke.yml", ".github/workflows/test.yml", ".gitignore", "README.md", "package.json", "package-lock.json", "src/confirm.ts", "src/index.ts", "src/jmap-client-extra.test.ts", "src/jmap-client.test.ts", "src/jmap-client.ts", "src/masked-authoring.test.ts", "src/outgoing-integrity.test.ts", "src/tool-policy.ts", "src/tool-safety.test.ts"];
 
 const PROMPT = `Merge the latest upstream into this fork without losing our additions.
 
@@ -28,14 +28,12 @@ Steps:
 1. git fetch upstream && git merge upstream/main
 2. If a file conflicts, keep upstream's structure and re-attach our lines
    (the list of touched files is below).
-   This fork runs MCP SDK v2 (@modelcontextprotocol/server and /client);
-   upstream may still use v1 (@modelcontextprotocol/sdk). Keep v2: never
-   re-add @modelcontextprotocol/sdk, keep serveStdio(buildServer) in
-   src/index.ts, and port any new v1 import to the v2 name (McpError and
-   ErrorCode are aliases of ProtocolError and ProtocolErrorCode there).
-   buildServer makes an McpServer, sets the tool handlers on server.server
-   and calls attachSkills(server): keep all three, or the skills/ folder
-   stops being served.
+   Both sides run MCP SDK v2. Keep serveStdio(buildServer) in src/index.ts:
+   buildServer makes an McpServer with extensions: skillExtensions and sets
+   the tool handlers on server.server. Upstream's single Server object cannot
+   serve 2026-07-28 or the skills/ folder.
+   Leave out .github/workflows/build-mcpb.yml and .github/dependabot.yml.
+   Old drafts move to Trash here; upstream destroys them.
 3. npm ci
 4. npm run build && npm test && npm run scan:secrets
 5. Read the upstream commits below. If one adds a feature we also ported,

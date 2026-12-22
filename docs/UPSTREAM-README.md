@@ -1,5 +1,3 @@
-> This is the README of [MadLlama25/fastmail-mcp](https://github.com/MadLlama25/fastmail-mcp) at the last merged upstream commit, kept word for word so nothing is lost. The fork's own README is [../README.md](../README.md). Setup, CalDAV, WebDAV, attachments on send, contacts scope and troubleshooting below still apply as written.
-
 # Fastmail MCP Server (Unofficial)
 
 An **unofficial** Model Context Protocol (MCP) server that provides access to the Fastmail API, enabling AI assistants to interact with email, contacts, and calendar data.
@@ -46,7 +44,7 @@ An **unofficial** Model Context Protocol (MCP) server that provides access to th
 ## Setup
 
 ### Prerequisites
-- Node.js 20+ 
+- Node.js 22 LTS or newer (22, 24, or 26)
 - A Fastmail account with API access
 - Fastmail API token
 
@@ -86,6 +84,12 @@ An **unofficial** Model Context Protocol (MCP) server that provides access to th
    # download_attachment savePaths are confined to this directory; set it to the root
    # you want attachments saved under to write there directly in one step.
    export FASTMAIL_DOWNLOAD_DIR="/path/to/your/downloads"
+   # Optional: require confirm: true on high-impact tools (sending, deleting, and
+   # overwrites). Off by default; strongly recommended when the assistant reads
+   # untrusted email. MCPB users can toggle "Require Confirmation" in settings.
+   export FASTMAIL_REQUIRE_CONFIRM="true"
+   # Optional: expose the developer-only test_bulk_operations tool. Hidden by default.
+   # export FASTMAIL_ENABLE_TEST_TOOLS="true"
    ```
 
 ### Running the Server
@@ -110,21 +114,21 @@ FASTMAIL_API_TOKEN="your_token" node dist/index.js
 
 > Note: `npx github:MadLlama25/fastmail-mcp` does **not** work on npm 10 (a known npm
 > `GitFetcher` bug). Use the clone above, or install the packaged
-> [Desktop Extension](#install-as-a-claude-desktop-extension-dxt).
+> [MCP Bundle](#install-as-a-claude-desktop-extension-mcpb).
 
-## Install as a Claude Desktop Extension (DXT)
+## Install as a Claude Desktop Extension (MCPB)
 
-You can install this server as a Desktop Extension for Claude Desktop using the packaged `.dxt` file.
+You can install this server as an MCP Bundle (MCPB) for Claude Desktop using the packaged `.mcpb` file.
 
 1. Build and pack:
    ```bash
    npm run build
-   npx @anthropic-ai/dxt pack
+   npx @anthropic-ai/mcpb pack
    ```
-   This produces `fastmail-mcp.dxt` in the project root.
+   This produces `fastmail-mcp.mcpb` in the project root.
 
 2. Install into Claude Desktop:
-   - Open the `.dxt` file, or drag it into Claude Desktop
+   - Open the `.mcpb` file, or drag it into Claude Desktop
    - When prompted:
      - Fastmail API Token: paste your token (stored encrypted by Claude) — required
      - Fastmail Base URL: leave blank to use `https://api.fastmail.com` (default)
@@ -134,52 +138,55 @@ You can install this server as a Desktop Extension for Claude Desktop using the 
 
 3. Use any of the tools (e.g. `get_recent_emails`).
 
-## Available Tools (52 Total)
+## Available Tools (51 Default; 52 with `FASTMAIL_ENABLE_TEST_TOOLS`)
 
-**Response shape for list/search tools:** the query tools (`list_emails`, `list_emails_metadata`, `search_emails`, `search_emails_metadata`, `get_recent_emails`, `advanced_search`, `advanced_search_metadata`, `list_contacts`, `search_contacts`) return a `{"total", "items"}` JSON envelope — `total` is the server-reported match count, `items` the returned page. When the server reports no total, a bare array is returned.
+**Response shape for list/search tools:** the query tools (`list_emails`, `list_emails_metadata`, `search_emails`, `search_emails_metadata`, `get_recent_emails`, `advanced_search`, `advanced_search_metadata`, `list_contacts`, `search_contacts`) return a `{"total", "items"}` JSON envelope — `total` is the server-reported match count, `items` the returned page. When the server reports no total, a bare array is returned. Email results include `mailboxIds` and resolved `mailboxPaths` (e.g. `["Gillhome.org/Catch-All"]`), strip invisible Fastmail padding characters from `preview` and collapse/trim whitespace, drop null/undefined fields, and omit internal `$x-*` keywords. When an unscoped search returns no results but matching messages exist in Trash/Spam, the envelope includes a `notes` array explaining how many were hidden and how to include them (`includeTrashSpam: true`).
+
+Unknown tool parameters are rejected with `InvalidParams` rather than silently ignored.
 
 **🎯 Most Popular Tools:**
 - **check_function_availability**: Check what's available and get setup guidance  
-- **test_bulk_operations**: Safely test bulk operations with dry-run mode
 - **send_email**: Full-featured email sending with proper draft/sent handling
 - **advanced_search**: Powerful multi-criteria email filtering
 - **get_recent_emails**: Quick access to recent emails from any mailbox
 
 ### Email Tools
 
-- **list_mailboxes**: Get all mailboxes in your account. On accounts with many mailboxes the full output can be large — pass `properties` for a slim view.
+- **list_mailboxes**: Get all mailboxes in your account. Every mailbox includes a `path` (e.g. `Gillhome.org/Catch-All`) to disambiguate duplicate leaf names. Default output omits the bulky `myRights` field (request it explicitly in `properties` if needed). On accounts with many mailboxes the full output can be large — pass `properties` for a slim view.
   - Parameters: `properties` (optional array of fields to return), `parentId` (optional; only children of this mailbox, `null` for top level)
 - **get_mailbox_by_name**: Look up a mailbox by its full path from the root (e.g. `Inbox/Receipts`)
   - Parameters: `path` (required)
 - **create_mailbox**: Create a new mailbox (folder/label)
   - Parameters: `name` (required), `parentId` (optional, omit or null for top level)
 - **list_emails**: List emails from a specific mailbox or all mailboxes
-  - Parameters: `mailboxId` (optional), `limit` (default: 20, max: 100), `ascending` (optional, oldest first)
+  - Parameters: `mailboxId` (optional), `limit` (default: 20, max: 100), `ascending` (optional, oldest first), `includeTrashSpam` (optional, default false; when `mailboxId` is omitted, Trash and Spam are excluded unless true)
 - **list_emails_metadata**: List emails from a mailbox, metadata only (headers, no body content)
-  - Parameters: `mailboxId` (optional), `limit` (default: 20, max: 100), `ascending` (optional, oldest first)
-- **get_email**: Get a specific email by ID
-  - Parameters: `emailId` (required)
-- **get_email_metadata**: Get a specific email's metadata only (allowlisted headers, no body)
+  - Parameters: `mailboxId` (optional), `limit` (default: 20, max: 100), `ascending` (optional, oldest first), `includeTrashSpam` (optional, default false)
+- **get_email**: Get a specific email by ID. Returns the text body by default (HTML body/HTML body values are omitted when a usable text body exists); HTML is returned automatically for HTML-only messages.
+  - Parameters: `emailId` (required), `includeHtml` (optional, default false; include `htmlBody`/HTML `bodyValues`)
+  - Results include `mailboxIds`/`mailboxPaths`, cleaned preview text, and meaningful keywords only.
+- **get_email_metadata**: Get a specific email's metadata only (allowlisted headers, no body; includes `mailboxIds`/`mailboxPaths`)
   - Parameters: `emailId` (required)
 - **send_email**: Send an email (supports threading via optional `inReplyTo` and `references` headers)
   - Parameters: `to` (required — array or comma-separated string), `cc` (optional array), `bcc` (optional array), `from` (optional), `mailboxId` (optional), `subject` (required), `textBody` (optional), `htmlBody` (optional), `inReplyTo` (optional array), `references` (optional array), `replyTo` (optional array), `attachments` (optional array — see [Email attachments on send](#email-attachments-on-send))
 - **reply_email**: Reply to an existing email with proper threading headers (automatically builds In-Reply-To and References). Set `send=false` to save as draft instead of sending.
-  - Parameters: `originalEmailId` (required), `to` (optional array, defaults to original sender), `cc` (optional array), `bcc` (optional array), `from` (optional), `textBody` (optional), `htmlBody` (optional), `send` (optional boolean, default: true), `replyTo` (optional array), `attachments` (optional array — see [Email attachments on send](#email-attachments-on-send))
+  - Parameters: `originalEmailId` (required), `to` (optional array, defaults to the original message's Reply-To address, then its sender), `cc` (optional array), `bcc` (optional array), `from` (optional), `textBody` (optional), `htmlBody` (optional), `send` (optional boolean, default: true; ambiguous values such as `"0"` are rejected instead of sending), `replyTo` (optional array), `attachments` (optional array — see [Email attachments on send](#email-attachments-on-send))
 - **create_draft**: Create an email draft (at least one of to/subject/body/attachments required; supports threading headers for reply drafts)
   - Parameters: `to` (optional array), `cc` (optional array), `bcc` (optional array), `from` (optional), `mailboxId` (optional), `subject` (optional), `textBody` (optional), `htmlBody` (optional), `replyTo` (optional array), `inReplyTo` (optional array), `references` (optional array), `attachments` (optional array — see [Email attachments on send](#email-attachments-on-send))
-- **edit_draft**: Edit an existing draft in place — only provided fields change; existing attachments are preserved
+- **edit_draft**: Save an updated replacement before deleting the original draft — only provided fields change; existing keywords (flags/labels), attachments, and every body part of an untouched MIME type are preserved. If a body part cannot be retrieved for preservation, the edit is rejected before anything is written. Returns the replacement's new email ID. State checks reject concurrent changes; if saving succeeds but cleanup fails, the error includes the replacement ID. Inspect both drafts rather than automatically repeating the edit.
   - Parameters: `emailId` (required), `to`, `cc`, `bcc`, `from`, `subject`, `textBody`, `htmlBody`, `replyTo`, `attachments` (all optional)
-- **send_draft**: Send an existing draft
+- **send_draft**: Send an existing draft. If the post-send move-to-Sent/draft-keyword cleanup cannot be confirmed, the tool returns a warning with the message ID; do not resend it.
   - Parameters: `emailId` (required)
 - **search_emails**: Search emails by content
-  - Parameters: `query` (required), `limit` (default: 20, max: 100), `ascending` (optional, oldest first), `excludeDrafts` (optional, omit draft messages)
+  - Parameters: `query` (required), `limit` (default: 20, max: 100), `ascending` (optional, oldest first), `excludeDrafts` (optional, omit draft messages), `includeTrashSpam` (optional, default false)
   - Drafts are **included by default**. Set `excludeDrafts: true` to filter them out server-side.
-  - Searches **all mailboxes including Trash and Spam**. For cleanup/verification flows, exclude the Trash mailbox explicitly (e.g. `advanced_search` with `excludeMailboxIds`) rather than trusting a bare search count.
-- **get_recent_emails**: Get the most recent emails (inspired by JMAP-Samples top-ten)
-  - Parameters: `limit` (default: 10, max: 50), `mailboxName` (optional), `ascending` (optional, oldest first)
-  - When `mailboxName` is omitted, all mailboxes are searched **except Trash and Spam**. Pass a mailbox name (e.g. `'inbox'`, `'sent'`) to scope to one folder.
-- **search_emails_metadata**: Search emails by content, returning metadata only
-  - Parameters: `query` (required), `limit` (default: 20, max: 100), `ascending` (optional, oldest first)
+  - Searches all mailboxes **except Trash and Spam by default**. Set `includeTrashSpam: true` to include Trash and Spam (for cleanup/verification flows, pass this or use `advanced_search` with an explicit Trash `mailboxId`).
+- **get_recent_emails**: Get the most recent emails (inspired by JMAP-Samples top-ten). Results include `threadId` and `mailboxPaths`.
+  - Parameters: `limit` (default: 10, max: 50), `mailboxName` (optional), `ascending` (optional, oldest first), `includeTrashSpam` (optional, default false)
+  - When `mailboxName` is omitted, all mailboxes are searched **except Trash and Spam** unless `includeTrashSpam: true`. Pass a mailbox name (e.g. `'inbox'`, `'sent'`) to scope to one folder.
+  - If the result is empty but matching messages exist only in Trash/Spam, a `notes` entry says how many were hidden.
+- **search_emails_metadata**: Search emails by content, returning metadata only (Trash and Spam excluded by default)
+  - Parameters: `query` (required), `limit` (default: 20, max: 100), `ascending` (optional, oldest first), `includeTrashSpam` (optional, default false)
 - **mark_email_read**: Mark an email as read or unread
   - Parameters: `emailId` (required), `read` (default: true)
 - **pin_email**: Pin or unpin an email
@@ -206,14 +213,14 @@ You can install this server as a Desktop Extension for Claude Desktop using the 
   - Parameters: `emailId` (required), `attachmentId` (required), `remotePath` (required, relative), `overwrite` (default false), `createParents` (default true)
   - The storage server and credentials come from `FASTMAIL_WEBDAV_*` env config; the tool only chooses the relative path beneath that base. Existing files are never replaced unless `overwrite: true`.
 - **advanced_search**: Advanced email search with multiple criteria
-  - Parameters: `query` (optional), `from` (optional), `to` (optional), `subject` (optional), `hasAttachment` (optional), `isUnread` (optional), `isPinned` (optional), `mailboxId` (optional), `requiredMailboxIds` (optional array — email must be in ALL of these), `excludeMailboxIds` (optional array — exclude emails in any of these), `after` (optional), `before` (optional), `limit` (default: 50, max: 100), `ascending` (optional, oldest first)
-  - Like `search_emails`, searches **all mailboxes including Trash and Spam** — scope with `mailboxId`/`excludeMailboxIds` when that matters. (`get_recent_emails` is the one that excludes Trash/Spam by default.)
-- **advanced_search_metadata**: Same filters as `advanced_search`, metadata-only results (no body content)
+  - Parameters: `query` (optional), `from` (optional), `to` (optional), `subject` (optional), `hasAttachment` (optional), `isUnread` (optional), `isPinned` (optional), `mailboxId` (optional), `requiredMailboxIds` (optional array — email must be in ALL of these), `excludeMailboxIds` (optional array — exclude emails in any of these), `after` (optional), `before` (optional), `limit` (default: 50, max: 100), `ascending` (optional, oldest first), `includeTrashSpam` (optional, default false)
+  - Unscoped searches exclude **Trash and Spam** by default; set `includeTrashSpam: true` to include them. Explicit mailbox scopes (`mailboxId`/`requiredMailboxIds`) are honored as given.
+- **advanced_search_metadata**: Same filters as `advanced_search`, metadata-only results (no body content; Trash/Spam excluded by default for unscoped searches)
 - **get_thread**: Get all emails in a conversation thread
   - Parameters: `threadId` (required), `includeDrafts` (optional, include in-progress drafts)
   - Draft messages are **excluded by default** (an in-progress reply is noise when reading a conversation). Set `includeDrafts: true` to include them. Drafts are identified by the `$draft` keyword, so the asymmetry with `search_emails` (which includes drafts by default) is deliberate: a search should still find everything you've written.
 - **get_thread_metadata**: Get all emails in a thread, metadata only. Also accepts an email ID and resolves its parent thread.
-  - Parameters: `threadId` (required), `includeDrafts` (optional)
+  - Parameters: `threadId` (required), `includeDrafts` (optional, include in-progress drafts; excluded by default)
 
 ### Email Statistics & Analytics
 
@@ -246,7 +253,7 @@ You can install this server as a Desktop Extension for Claude Desktop using the 
   - Parameters: `query` (required), `limit` (default: 20, max: 100)
 - **create_contact**: Create a new contact (requires read-write contacts scope on the API token)
   - Parameters: `name` `{given, surname, full}`, `emails` `[{address, label}]`, `phones` `[{number, label}]`, `addresses` `[{full, label}]`, `notes`, `addressBookId` (all optional, but a name or one email is required)
-- **update_contact**: Update an existing contact — each provided field **wholly replaces** the stored value (`emails: []` removes all emails); unspecified fields are untouched
+- **update_contact**: Update an existing contact — each provided field **wholly replaces** the stored value (`emails: []` / `phones: []` / `addresses: []` removes them; `notes: ""` clears the note); unspecified fields are untouched
   - Parameters: `contactId` (required), same fields as create, `expectState` (optional JMAP state precondition)
 - **delete_contact**: Permanently delete a contact (cannot be undone)
   - Parameters: `contactId` (required), `expectState` (optional)
@@ -258,23 +265,23 @@ You can install this server as a Desktop Extension for Claude Desktop using the 
   - Parameters: `calendarId` (optional), `startDate` (optional, ISO 8601), `endDate` (optional, ISO 8601), `limit` (default: 50, max: 500)
 - **get_calendar_event**: Get a specific calendar event by ID. Returns organizer and participants when available.
   - Parameters: `eventId` (required)
-- **create_calendar_event**: Create a new calendar event. Supports date-only (e.g. `2026-04-01`) for all-day events. DTEND is exclusive per RFC 5545 — a one-day event on April 1 needs `end: "2026-04-02"`.
-  - Parameters: `calendarId` (required), `title` (required), `description` (optional), `start` (required, ISO 8601 or date-only), `end` (required, ISO 8601 or date-only), `location` (optional), `participants` (optional array of `{email, name?}`)
-- **update_calendar_event**: Patch an existing calendar event. Preserves all existing data (attendees, reminders, recurrence rules, etc.) not being changed. Omit a field to leave it unchanged; passing an empty or whitespace-only string for `title`, `description`, or `location` is rejected (it won't silently blank the property). To delete `description` or `location`, list them in `clearFields`. Floating times (no Z/offset) preserve the original timezone. WARNING: providing `participants` replaces ALL existing attendee data; `participants: []` removes all attendees (and the now-orphaned ORGANIZER).
-  - Parameters: `eventId` (required), `title`, `description`, `start`, `end`, `location`, `participants` (array of `{email, name?}`), `clearFields` (array of `"description"`/`"location"` to delete), `confirmRecurring` (boolean)
-- **delete_calendar_event**: Delete a calendar event
+- **create_calendar_event**: Create a new calendar event. Supports date-only (e.g. `2026-04-01`) for all-day events. DTEND is exclusive per RFC 5545 — a one-day event on April 1 needs `end: "2026-04-02"`. Optional `transparency` (`OPAQUE`/`TRANSPARENT`) sets the iCal TRANSP free/busy flag.
+  - Parameters: `calendarId` (required), `title` (required), `description` (optional), `start` (required, ISO 8601 or date-only), `end` (required, ISO 8601 or date-only), `location` (optional), `transparency` (optional, `OPAQUE`/`TRANSPARENT`), `timeZone` (optional IANA name, e.g. `Europe/London`; tags local `start`/`end` with that TZID so the event keeps its wall-clock time across DST), `participants` (optional array of `{email, name?}`)
+- **update_calendar_event**: Patch an existing calendar event. Preserves all existing data (attendees, reminders, recurrence rules, etc.) not being changed. Omit a field to leave it unchanged; passing an empty or whitespace-only string for `title`, `description`, or `location` is rejected (it won't silently blank the property). To delete `description`, `location`, or `transparency`, list them in `clearFields`. Floating times (no Z/offset) preserve the original timezone. WARNING: providing `participants` replaces ALL existing attendee data; `participants: []` removes all attendees (and the now-orphaned ORGANIZER).
+  - Parameters: `eventId` (required), `title`, `description`, `start`, `end`, `location`, `transparency` (`OPAQUE`/`TRANSPARENT`), `timeZone` (IANA name; applies to `start`/`end` passed in the same call), `participants` (array of `{email, name?}`), `clearFields` (array of `"description"`/`"location"`/`"transparency"` to delete), `confirmRecurring` (boolean)
+- **delete_calendar_event**: Delete a calendar event by UID or exact object URL. If a UID matches events in multiple calendars the call is rejected as ambiguous; pass the exact URL to pick one. Deleting a recurring event removes the entire series and requires `confirmRecurring: true`.
   - Parameters: `eventId` (required)
 
 #### Calendar known limitations
 
-- **Recurring events**: Only "all events" modification is supported (master VEVENT). "This event only" or "this and future events" are not supported. Changing start/end on recurring events with exception overrides requires `confirmRecurring: true` — orphaned exceptions are pruned to prevent server errors.
+- **Recurring events**: Only "all events" modification is supported (master VEVENT). "This event only" or "this and future events" are not supported. Changing start/end on recurring events with exception overrides requires `confirmRecurring: true` — orphaned exceptions are pruned to prevent server errors. Deleting a recurring event also requires `confirmRecurring: true` because it removes the entire series.
 - **Attendee parameters**: RSVP, ROLE, CUTYPE and other attendee parameters are parsed on read but not settable on create/update — only `email` and `name` are accepted.
 
 ### Identity & Testing Tools
 
 - **list_identities**: List sending identities (email addresses that can be used for sending)
-- **check_function_availability**: Check which functions are available based on account permissions (includes setup guidance). Calendar tools run over CalDAV, so calendar is reported available when CalDAV credentials are configured, regardless of the JMAP calendar capability.
-- **test_bulk_operations**: Safely test bulk operations with dry-run mode
+- **check_function_availability**: Check which functions are available based on account permissions (includes the server `version` and setup guidance). Calendar tools run over CalDAV, so calendar is reported available when CalDAV credentials are configured, regardless of the JMAP calendar capability.
+- **test_bulk_operations**: Opt-in developer/testing tool, hidden from `tools/list` and availability unless `FASTMAIL_ENABLE_TEST_TOOLS=1` (or `true`/`yes`/`on`). Safely tests bulk operations with dry-run mode.
   - Parameters: `dryRun` (default: true), `limit` (default: 3)
 
 ## API Information
@@ -292,7 +299,7 @@ Many features in this MCP server are inspired by the official [Fastmail JMAP-Sam
 The server uses bearer token authentication with Fastmail's API. API tokens provide secure access without exposing your main account password.
 
 ### Rate Limits
-Fastmail applies rate limits to API requests. The server handles standard rate limiting, but excessive requests may be throttled.
+Fastmail applies rate limits to API requests. JMAP requests use a bounded timeout and retry HTTP 429 responses with a capped `Retry-After` delay; excessive requests may still be throttled.
 
 ## CalDAV Calendar Support
 
@@ -332,6 +339,30 @@ export FASTMAIL_WEBDAV_PASSWORD="app-password-with-files-scope"
 
 The URL must be HTTPS. Note: Fastmail Files ignores the WebDAV `If-None-Match` precondition, so the tool performs an explicit existence check before non-overwrite uploads.
 
+### Masked email authoring and sending
+
+Draft authoring and sending accept an explicit `from` address that matches a
+sending identity (including wildcard identities), or an owned Fastmail Masked
+Email address in the `enabled` or `disabled` state. Mask ownership is verified
+with [Fastmail's Masked Email API](https://www.fastmail.com/dev/#masked-email-api)
+on the mail account; received-message headers alone are not proof of ownership.
+If this API is unavailable or ownership cannot be verified, the operation fails
+before writing mail. Ordinary sending identities do not require this capability.
+
+`create_draft`, `edit_draft`, and `reply_email` with `send=false` do not create
+sending identities. Editing a reply draft preserves its `In-Reply-To` and
+`References` headers, including when the subject changes.
+
+On an explicit send (`send_email`, `send_draft`, or `reply_email` with `send=true`,
+which is the default), an owned mask without a matching identity first gets a
+persistent sending identity through standard JMAP `Identity/set`. This identity
+uses the masked address and an empty display name; it does not copy the primary
+identity's name, reply-to address, Bcc, or signatures. Later sends reuse it through
+`Identity/get`. The server must permit identity creation: a denial or missing
+returned identity ID stops before mail creation or submission. If a later send
+step fails, the newly created identity may remain for reuse. No mask is created,
+enabled, disabled, or deleted by these tools.
+
 ### Email attachments on send
 
 `send_email`, `create_draft`, `edit_draft`, and `reply_email` accept an `attachments` array. Each entry uses exactly one source:
@@ -341,6 +372,44 @@ The URL must be HTTPS. Note: Fastmail Files ignores the WebDAV `If-None-Match` p
 - `{ "blobId": "...", "name": "...", "type": "..." }` — an already-uploaded JMAP blob
 
 Uploads respect the server's `maxSizeUpload` (~50 MB on Fastmail). Editing a draft preserves its existing attachments.
+
+### Identity signatures
+
+Automatic signatures are disabled by default. To enable them, set `FASTMAIL_AUTO_SIGNATURE`
+to `1`, `true`, `yes`, or `on` in the server's environment (Claude Desktop extension users
+can toggle **Automatic Email Signatures** in the extension settings).
+
+The descriptions of `send_email`, `reply_email`, `create_draft`, and `edit_draft` explicitly
+state whether automatic signatures are enabled or disabled. When enabled, the server adds a
+signature only if the resolved sending JMAP identity (RFC 8621 §6.1) has a nonblank signature
+configured for that body part's format.
+
+An exact identity match for `from` takes priority over a wildcard such as `*@example.com`,
+even when the exact identity has no signature.
+
+- Each body part is signed with its matching signature: `textBody` gets `textSignature`,
+  `htmlBody` gets `htmlSignature`. A part you did not supply is never created, so a plain-text
+  message stays plain text. Blank or whitespace-only `htmlBody` values are preserved.
+- In a full HTML document, the signature goes before the closing `</body>` tag, or before
+  `</html>` if there is no closing `</body>`.
+- For common quoted replies (lines starting with `>`, an `On ... wrote:`
+  attribution, or an HTML `<blockquote>`), the server tries to place the signature above
+  the quote. Other quote formats may go unrecognized.
+- Identities with no signature configured are left alone. Fastmail stores placeholders (`"\n"`,
+  `<div><br></div>`) for these, and appending them would add nothing but whitespace.
+- Replaying a simple body with the same signature at the insertion point avoids a duplicate.
+  Edited signatures or complex formatting may still result in duplicates.
+- With automatic signatures enabled, changing the `from` address in `edit_draft` (including
+  switching to a Masked Email address) requires explicitly replacing every existing body
+  format. If any is omitted, the edit fails before any writes. Remove the old signature from
+  both `textBody` and `htmlBody` when supplying them. The server does not strip it.
+- If the address stays the same, `edit_draft` signs only the parts you replace and preserves
+  omitted parts. With automatic signatures disabled, omitted parts are preserved even when
+  the address changes.
+- `send_draft` does not sign — it submits an already-composed draft as-is.
+
+To change what is appended, edit the signature on the identity in Fastmail
+(Settings → Identities); this server does not define signatures of its own.
 
 ### Contacts write scope
 
@@ -359,6 +428,7 @@ src/
 ├── webdav-files-client.ts # WebDAV file storage client (save_attachment_to_webdav)
 ├── url-validation.ts      # Base-URL allowlist / HTTPS validation
 ├── coerce.ts              # Input coercion helpers
+├── signature.ts           # Identity signature application (textSignature / htmlSignature)
 └── *.test.ts              # Unit tests (colocated)
 ```
 
@@ -416,13 +486,50 @@ If contacts functions return "Forbidden" errors:
 
 Use the built-in testing tools:
 - **check_function_availability**: See what's available and get setup help
-- **test_bulk_operations**: Safely test bulk operations without making changes
+- **test_bulk_operations**: Opt-in (`FASTMAIL_ENABLE_TEST_TOOLS=1`) safe dry-run bulk operation test
 
 For more detailed error information, check the console output when running the server.
 
 ## Privacy & Security
 
-- API tokens are stored encrypted by Claude Desktop when installed via the DXT and are never logged by this server.
-- The server avoids logging raw errors and sensitive data (tokens, email addresses, identities, attachment names/blobIds) in error messages.
+- API tokens are stored encrypted by Claude Desktop when installed via the MCPB and are never logged by this server.
+- Error messages are scrubbed of credentials before they reach the MCP client: `Bearer`/`Basic` auth headers, Fastmail `fmu…` token shapes, and the exact configured secrets (API token, CalDAV/WebDAV passwords and usernames) are replaced with `[REDACTED]`. Server-provided error descriptions are passed through so failures stay diagnosable and may echo values from the request or response.
 - Tool responses may include your email metadata/content by design (e.g., listing emails) but internal identifiers and credentials are not disclosed beyond what Fastmail returns for the requested data.
-- If you encounter errors, messages are sanitized and summarized to prevent leaking personal information.
+- The server's own log output is limited to static startup messages.
+
+### Prompt-injection safety
+
+Email, calendar, and contact content returned by this server is untrusted input. An
+assistant that reads a malicious message could be induced to call tools that send mail,
+delete data, or overwrite files. Defenses in this server:
+
+- **Tool annotations**: every tool declares MCP `annotations` (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`) so clients that honor them can
+  gate or confirm risky calls.
+- **Opt-in confirmation gate**: set `FASTMAIL_REQUIRE_CONFIRM` to `1`, `true`, `yes`, or
+  `on` (MCPB users: toggle **Require Confirmation**). When enabled, the following tools
+  require `confirm: true`; missing, false, or ambiguous values are rejected with
+  `InvalidParams` before any network call:
+  - `send_email`, `send_draft`, and `reply_email` when it sends (`send: false` draft
+    saves do not require it)
+  - `delete_email`, `bulk_delete`, `delete_contact`, `delete_calendar_event`
+  - `test_bulk_operations` when `dryRun: false`
+  - `save_attachment_to_webdav` when `overwrite: true`
+  - `download_attachment` when `savePath` names an existing entry in the download directory
+  - Deleting a recurring calendar event still also requires `confirmRecurring: true`.
+- **Metadata-only reads**: `list_emails_metadata`, `get_email_metadata`,
+  `search_emails_metadata`, `advanced_search_metadata`, and `get_thread_metadata` return
+  headers without bodies/previews when the workflow does not need content.
+- **Leaner email responses**: `get_email` returns text by default (HTML only with
+  `includeHtml: true` or when no usable text body exists); search/list tools exclude
+  Trash and Spam by default (`includeTrashSpam: true` to opt in) and report hidden
+  Trash/Spam matches in `notes` when an unscoped search would otherwise be empty;
+  previews strip invisible Fastmail padding characters and collapse/trim whitespace;
+  null fields and internal `$x-*` keywords are omitted; results include
+  `mailboxIds`/`mailboxPaths`. Unknown tool parameters are rejected.
+- **Confinement**: local attachment reads/writes stay inside `FASTMAIL_DOWNLOAD_DIR`;
+  WebDAV paths are relative under the configured base URL; credentials never travel to
+  unconfigured hosts or through redirects.
+- **Recommendation**: use a least-privilege Fastmail API token, enable
+  `FASTMAIL_REQUIRE_CONFIRM`, and keep your MCP client's approval prompts enabled for
+  destructive tools.

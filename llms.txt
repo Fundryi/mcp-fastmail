@@ -23,10 +23,11 @@ Two ways an agent meets this project: through the tools (the server sends instru
 ## Facts that save a round trip
 
 - User folders usually sit under Inbox. Most path arguments also try the Inbox prefix; list_unread_across needs the full path or an id.
-- A plain API token has mail, submission, contacts and masked email. No sieve, quota or vacation responder; those tools refuse and name the capability.
+- An API token can have mail, submission, contacts and masked email. Fastmail offers no scope for sieve, quota or the vacation responder; those tools refuse.
 - Mailbox writes take name, parentId, isSubscribed, sortOrder and raw extra. Fastmail rejects colour and the identity link from an API token; set them in the web app.
-- Errors come back as tool results with isError and a JSON body: optionally the JMAP error, needsConfirm, count and threshold, readOnly, capability or official. Only an unknown tool name is a protocol error (-32602).
+- Errors come back as tool results with isError and a JSON body: optionally the JMAP error, needsConfirm, count and threshold, readOnly, capability, sent or official. Only an unknown tool name is a protocol error (-32602).
 - Every local tool carries readOnlyHint; official_* tools keep Fastmail's own annotations. docs/TOOLS.md marks each local tool Read-only or Writes. The tool list is the same in read-only mode; writes refuse.
+- List and search tools leave out Trash and Spam unless a mailbox is named or includeTrashSpam is true. Bulk filters and summaries include them.
 - Results without bodies: the *_metadata tools (list_emails_metadata, search_emails_metadata, advanced_search_metadata, get_email_metadata, get_thread_metadata).
 - First calls: list_mailboxes with properties ["id","name","parentId","role","totalEmails","unreadEmails"], then check_function_availability for contacts, calendars and files.
 - Protocol: MCP 2026-07-28 (stateless) and the older revisions 2024-10-07 to 2025-11-25, all over stdio. MCP TypeScript SDK v2.

@@ -1,3 +1,5 @@
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
+
 // Some MCP clients (e.g. Claude Cowork as of 2026-04-08, issue #54) stringify
 // structured params before dispatch. These helpers coerce such values back to
 // their expected shapes so the handlers work against both strict and lenient clients.
@@ -42,17 +44,31 @@ export function redactBearerTokens(input: string): string {
   return out;
 }
 
+function coerceArrayEntries(value: unknown[], paramName = 'value'): string[] {
+  return value.map((entry, index) => {
+    if (typeof entry === 'string') return entry;
+    if (typeof entry === 'number' && Number.isFinite(entry)) return String(entry);
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
+      `Invalid ${paramName} entry at index ${index}: expected a string, got ${JSON.stringify(entry)}.`,
+    );
+  });
+}
+
 export function coerceStringArray(value: unknown): string[] | undefined {
   if (value === undefined || value === null) return undefined;
-  if (Array.isArray(value)) return value.map(String);
+  if (Array.isArray(value)) return coerceArrayEntries(value);
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (!trimmed) return [];
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) return parsed.map(String);
-    } catch { /* fall through to comma-split */ }
+      if (Array.isArray(parsed)) return coerceArrayEntries(parsed);
+    } catch (err) {
+      if (err instanceof ProtocolError) throw err;
+      /* fall through to comma-split */
+    }
   }
   return trimmed.split(',').map(s => s.trim()).filter(Boolean);
 }
@@ -77,4 +93,23 @@ export function coerceBool(value: unknown): boolean | undefined {
   if (value === 'true') return true;
   if (value === 'false') return false;
   return undefined;
+}
+
+// Fail-closed boolean for actions where guessing has side effects (sending a
+// message, marking mail read/pinned, deleting a series). Accepts real booleans
+// and case-insensitive/padded "true"/"false" strings from lenient MCP clients,
+// returns undefined when the parameter was omitted, and rejects anything else
+// with InvalidParams instead of falling through to a truthiness default.
+export function coerceStrictBool(value: unknown, paramName: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  throw new ProtocolError(
+    ProtocolErrorCode.InvalidParams,
+    `Invalid value for "${paramName}": expected true or false, got ${JSON.stringify(value)}. Use a boolean or the string "true"/"false".`,
+  );
 }

@@ -1,4 +1,5 @@
 import { DAVClient, DAVCalendar, DAVCalendarObject } from 'tsdav';
+import { noRedirectFetch } from './safe-fetch.js';
 // rrule is used for RRULE expansion when detecting orphaned exception VEVENTs
 // during recurring event time changes. This allows selective pruning — only
 // exceptions whose RECURRENCE-ID no longer matches a valid occurrence are removed.
@@ -39,6 +40,11 @@ export interface CalendarEvent {
   start?: string;
   end?: string;
   location?: string;
+  /** Original occurrence time; id/url still identify the series for existing CRUD tools. */
+  recurrenceId?: string;
+  status?: string;
+  transparency?: string;   // TRANSP: OPAQUE or TRANSPARENT
+  timeZone?: string;       // TZID of DTSTART; absent for UTC, floating and all-day times
   organizer?: Participant;
   participants?: Participant[];
 }
@@ -49,7 +55,7 @@ export interface CalendarEvent {
  */
 /**
  * Resolve the ORGANIZER display name from a raw env value, falling back when
- * it is unset, blank, or an unresolved DXT config placeholder like
+ * it is unset, blank, or an unresolved MCPB config placeholder like
  * "${user_config.fastmail_caldav_display_name}" — a raw process.env read here
  * would otherwise embed the literal placeholder into generated iCal.
  */
@@ -59,9 +65,94 @@ export function resolveDisplayName(raw: string | undefined, fallback: string): s
   return trimmed;
 }
 
+/**
+ * Validate a caller-supplied TRANSP value (RFC 5545 §3.8.2.7). Whitelisted so
+ * nothing caller-supplied can inject extra lines into the iCal body.
+ */
+export function normalizeTransparency(value: string): 'OPAQUE' | 'TRANSPARENT' {
+  const transp = value.toUpperCase();
+  if (transp !== 'OPAQUE' && transp !== 'TRANSPARENT') {
+    throw new Error(`Invalid transparency: ${value}. Expected OPAQUE or TRANSPARENT`);
+  }
+  return transp;
+}
+
+/**
+ * Validate a caller-supplied IANA time zone and return its canonical name.
+ * Charset check rejects offset zones like "+01:00" (Intl accepts them, but they
+ * are not TZIDs) and anything that could break out of the TZID parameter.
+ */
+export function normalizeTimeZone(value: string): string {
+  let tz: string;
+  try {
+    tz = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone;
+  } catch {
+    throw new Error(`Invalid timeZone: ${value}. Expected an IANA name like Europe/London`);
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_+\-\/]*$/.test(tz)) {
+    throw new Error(`Invalid timeZone: ${value}. Expected an IANA name like Europe/London`);
+  }
+  return tz;
+}
+
+// RFC 5545 folding: any line starting with space or tab is a continuation of
+// the previous content line, so it is never a structural BEGIN/END boundary —
+// even if its text reads " BEGIN:VALARM" or " END:VEVENT".
+function isFoldedContinuation(line: string): boolean {
+  return line.startsWith(' ') || line.startsWith('\t');
+}
+
+interface ICalComponentSpan {
+  /** Character offset of the first character of the BEGIN line. */
+  start: number;
+  /** Character offset one past the last character of the END line (no newline). */
+  end: number;
+  /** Exact source slice for this component block. */
+  text: string;
+}
+
+/**
+ * Find BEGIN:<name> ... END:<name> component blocks, ignoring folded
+ * continuation lines as structural boundaries and tracking nesting of the same
+ * component via depth. Offsets refer to the original string so callers can
+ * reorder or splice blocks without rewriting line endings.
+ */
+function findICalComponentSpans(data: string, componentName: string): ICalComponentSpan[] {
+  const beginTag = `BEGIN:${componentName}`;
+  const endTag = `END:${componentName}`;
+  const spans: ICalComponentSpan[] = [];
+  let depth = 0;
+  let blockStart = -1;
+  let lineStart = 0;
+
+  while (lineStart < data.length) {
+    let lineEnd = data.indexOf('\n', lineStart);
+    const nextLineStart = lineEnd === -1 ? data.length : lineEnd + 1;
+    if (lineEnd === -1) lineEnd = data.length;
+    let contentEnd = lineEnd;
+    if (contentEnd > lineStart && data[contentEnd - 1] === '\r') contentEnd--;
+    const line = data.slice(lineStart, contentEnd);
+
+    if (!isFoldedContinuation(line)) {
+      const trimmed = line.trim();
+      if (trimmed === beginTag) {
+        depth++;
+        if (depth === 1) blockStart = lineStart;
+      } else if (trimmed === endTag) {
+        if (depth > 0) depth--;
+        if (depth === 0 && blockStart !== -1) {
+          spans.push({ start: blockStart, end: contentEnd, text: data.slice(blockStart, contentEnd) });
+          blockStart = -1;
+        }
+      }
+    }
+    lineStart = nextLineStart;
+  }
+  return spans;
+}
+
 export function extractVEvent(data: string): string | null {
-  const match = data.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/);
-  return match ? match[0] : null;
+  return findICalComponentSpans(data, 'VEVENT')[0]?.text ?? null;
 }
 
 /**
@@ -89,30 +180,53 @@ export function findValueBoundary(line: string): number {
  * and VALUE=DATE (KEY;VALUE=DATE:20260319) forms.
  * Also handles line folding (continuation lines starting with space/tab).
  */
-export function parseICalValue(vevent: string, key: string): string | undefined {
-  // Match KEY followed by either ; (params) or : (value), capturing the rest
-  const regex = new RegExp(`^(${key}[;:].*)$`, 'm');
-  const match = vevent.match(regex);
-  if (!match) return undefined;
+function componentRootDepth(lines: string[]): { depth: number; rootType: string | null } {
+  let rootType: string | null = null;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '');
+    if (isFoldedContinuation(line)) continue;
+    const trimmed = line.trim();
+    if (trimmed.startsWith('BEGIN:')) {
+      rootType = trimmed.slice('BEGIN:'.length).toUpperCase();
+      break;
+    }
+  }
+  // A VEVENT/VTIMEZONE passed on its own allows depth 1; a full VCALENDAR
+  // wrapper places VEVENT properties at depth 2. Bare property lines are 0.
+  return { depth: rootType === 'VCALENDAR' ? 2 : (rootType ? 1 : 0), rootType };
+}
 
-  // Strip trailing \r that multiline regex captures on CRLF input
-  let fullLine = match[1].replace(/\r$/, '');
+export function parseICalValue(vevent: string, key: string): string | undefined {
   const lines = vevent.split(/\r?\n/);
-  const matchIdx = lines.findIndex(l => l === fullLine);
-  if (matchIdx >= 0) {
-    for (let i = matchIdx + 1; i < lines.length; i++) {
-      if (lines[i].startsWith(' ') || lines[i].startsWith('\t')) {
-        fullLine += lines[i].substring(1);
+  const regex = new RegExp(`^${key}[;:]`);
+  const allowedDepth = componentRootDepth(lines).depth;
+  let depth = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, '');
+    if (isFoldedContinuation(line)) continue;
+    const trimmed = line.trim();
+    if (trimmed.startsWith('BEGIN:')) { depth++; continue; }
+    if (trimmed.startsWith('END:')) { depth = Math.max(0, depth - 1); continue; }
+    if (depth > allowedDepth) continue;
+    if (!regex.test(line)) continue;
+
+    let fullLine = line;
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j];
+      if (next.startsWith(' ') || next.startsWith('\t')) {
+        fullLine += next.substring(1);
       } else {
         break;
       }
     }
-  }
 
-  // Use quote-aware colon detection for the parameter/value boundary
-  const colonIdx = findValueBoundary(fullLine);
-  if (colonIdx === -1) return undefined;
-  return fullLine.substring(colonIdx + 1).trim();
+    // Use quote-aware colon detection for the parameter/value boundary
+    const colonIdx = findValueBoundary(fullLine);
+    if (colonIdx === -1) return undefined;
+    return fullLine.substring(colonIdx + 1).trim();
+  }
+  return undefined;
 }
 
 /**
@@ -122,10 +236,17 @@ export function parseICalValue(vevent: string, key: string): string | undefined 
 export function parseAllICalProperties(vevent: string, key: string): string[] {
   const lines = vevent.split(/\r?\n/);
   const regex = new RegExp(`^${key}[;:]`);
+  const allowedDepth = componentRootDepth(lines).depth;
   const results: string[] = [];
+  let depth = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
+    if (isFoldedContinuation(line)) continue;
+    const trimmed = line.trim();
+    if (trimmed.startsWith('BEGIN:')) { depth++; continue; }
+    if (trimmed.startsWith('END:')) { depth = Math.max(0, depth - 1); continue; }
+    if (depth > allowedDepth) continue;
     if (!regex.test(line)) continue;
 
     // Unfold continuation lines
@@ -302,12 +423,13 @@ export function replaceICalProperty(icalData: string, key: string, newLine: stri
   const lineEnding = detectLineEnding(icalData);
   const lines = icalData.split(/\r?\n/);
 
-  const veventStart = lines.findIndex(l => l.trim() === 'BEGIN:VEVENT');
+  const veventStart = lines.findIndex(l => !isFoldedContinuation(l) && l.trim() === 'BEGIN:VEVENT');
   if (veventStart === -1) throw new Error('replaceICalProperty: BEGIN:VEVENT not found');
 
   let veventEnd = -1;
   let depth = 0;
   for (let i = veventStart; i < lines.length; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     const trimmed = lines[i].trim();
     if (trimmed.startsWith('BEGIN:')) depth++;
     if (trimmed.startsWith('END:')) {
@@ -326,6 +448,7 @@ export function replaceICalProperty(icalData: string, key: string, newLine: stri
   let nestDepth = 0;
 
   for (let i = veventStart + 1; i < veventEnd; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     const trimmed = lines[i].trim();
     if (trimmed.startsWith('BEGIN:')) { nestDepth++; continue; }
     if (trimmed.startsWith('END:')) { nestDepth--; continue; }
@@ -351,6 +474,7 @@ export function replaceICalProperty(icalData: string, key: string, newLine: stri
     // RFC 5545 ABNF is `eventprop *alarmc`, so properties must precede alarms.
     let insertAt = veventEnd;
     for (let i = veventStart + 1; i < veventEnd; i++) {
+      if (isFoldedContinuation(lines[i])) continue;
       if (lines[i].trim().startsWith('BEGIN:')) { insertAt = i; break; }
     }
     const newLines = newLine.split(/\r?\n/);
@@ -370,12 +494,13 @@ export function removeAllICalProperties(icalData: string, key: string): string {
   const lineEnding = detectLineEnding(icalData);
   const lines = icalData.split(/\r?\n/);
 
-  const veventStart = lines.findIndex(l => l.trim() === 'BEGIN:VEVENT');
+  const veventStart = lines.findIndex(l => !isFoldedContinuation(l) && l.trim() === 'BEGIN:VEVENT');
   if (veventStart === -1) throw new Error('removeAllICalProperties: BEGIN:VEVENT not found');
 
   let veventEnd = -1;
   let depth = 0;
   for (let i = veventStart; i < lines.length; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     const trimmed = lines[i].trim();
     if (trimmed.startsWith('BEGIN:')) depth++;
     if (trimmed.startsWith('END:')) {
@@ -394,6 +519,7 @@ export function removeAllICalProperties(icalData: string, key: string): string {
   let nestDepth = 0;
 
   for (let i = veventStart + 1; i < veventEnd; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     const trimmed = lines[i].trim();
     if (trimmed.startsWith('BEGIN:')) { nestDepth++; continue; }
     if (trimmed.startsWith('END:')) { nestDepth--; continue; }
@@ -427,13 +553,14 @@ export function insertBeforeEndVEvent(icalData: string, newLine: string): string
   const lineEnding = detectLineEnding(icalData);
   const lines = icalData.split(/\r?\n/);
 
-  const veventStart = lines.findIndex(l => l.trim() === 'BEGIN:VEVENT');
+  const veventStart = lines.findIndex(l => !isFoldedContinuation(l) && l.trim() === 'BEGIN:VEVENT');
   if (veventStart === -1) throw new Error('insertBeforeEndVEvent: BEGIN:VEVENT not found');
 
   let veventEnd = -1;
   let firstSubComponent = -1;
   let depth = 0;
   for (let i = veventStart; i < lines.length; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     const trimmed = lines[i].trim();
     if (trimmed.startsWith('BEGIN:')) {
       depth++;
@@ -467,10 +594,12 @@ export function removeOrphanedVTimezones(icalData: string): string {
   // Find all VTIMEZONE blocks and their TZIDs
   const tzBlocks: Array<{ tzid: string; start: number; end: number }> = [];
   for (let i = 0; i < lines.length; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     if (lines[i].trim() === 'BEGIN:VTIMEZONE') {
       const blockStart = i;
       let blockEnd = -1;
       for (let j = i + 1; j < lines.length; j++) {
+        if (isFoldedContinuation(lines[j])) continue;
         if (lines[j].trim() === 'END:VTIMEZONE') {
           blockEnd = j;
           break;
@@ -491,8 +620,10 @@ export function removeOrphanedVTimezones(icalData: string): string {
   const nonTzLines: string[] = [];
   let inTz = false;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() === 'BEGIN:VTIMEZONE') { inTz = true; continue; }
-    if (lines[i].trim() === 'END:VTIMEZONE') { inTz = false; continue; }
+    if (!isFoldedContinuation(lines[i])) {
+      if (lines[i].trim() === 'BEGIN:VTIMEZONE') { inTz = true; continue; }
+      if (lines[i].trim() === 'END:VTIMEZONE') { inTz = false; continue; }
+    }
     if (!inTz) nonTzLines.push(lines[i]);
   }
   // Unfold before scanning so a reference split across a folded line isn't
@@ -527,9 +658,11 @@ export function removeExceptionVEvents(icalData: string, orphanedRecurrenceIds: 
   // Find all VEVENT blocks
   const veventBlocks: Array<{ start: number; end: number; recurrenceId?: string }> = [];
   for (let i = 0; i < lines.length; i++) {
+    if (isFoldedContinuation(lines[i])) continue;
     if (lines[i].trim() === 'BEGIN:VEVENT') {
       const blockStart = i;
       for (let j = i + 1; j < lines.length; j++) {
+        if (isFoldedContinuation(lines[j])) continue;
         if (lines[j].trim() === 'END:VEVENT') {
           // Extract RECURRENCE-ID using parseICalValue for consistency
           // with the orphan detection code path (handles unfolding)
@@ -624,7 +757,7 @@ export function parseICalDuration(duration: string, start: string): string | und
 }
 
 export function parseCalendarObject(obj: DAVCalendarObject, options?: { includeParticipants?: boolean }): CalendarEvent {
-  const vevent = extractVEvent(obj.data || '');
+  const vevent = extractVEvent(normalizeMasterVEventFirst(obj.data || ''));
   if (!vevent) {
     // No VEVENT found — return minimal event
     return {
@@ -639,6 +772,9 @@ export function parseCalendarObject(obj: DAVCalendarObject, options?: { includeP
   const rawStart = parseICalValue(vevent, 'DTSTART');
   let rawEnd = parseICalValue(vevent, 'DTEND');
   const location = parseICalValue(vevent, 'LOCATION');
+  const transparency = parseICalValue(vevent, 'TRANSP');
+  const tzMatch = parseAllICalProperties(vevent, 'DTSTART')[0]?.match(/;TZID=("[^"]*"|[^;:]+)/);
+  const timeZone = tzMatch ? tzMatch[1].replace(/^"|"$/g, '') : undefined;
   const uid = parseICalValue(vevent, 'UID') || obj.url || '';
 
   // DURATION parsing: compute end from start + duration if DTEND absent
@@ -658,6 +794,8 @@ export function parseCalendarObject(obj: DAVCalendarObject, options?: { includeP
             start: formatICalDate(rawStart),
             end: computedEnd,
             location: location ? unescapeICalText(location) : undefined,
+            transparency,
+            timeZone,
           };
           if (options?.includeParticipants) {
             addParticipantsToEvent(event, vevent);
@@ -676,6 +814,8 @@ export function parseCalendarObject(obj: DAVCalendarObject, options?: { includeP
     start: formatICalDate(rawStart),
     end: formatICalDate(rawEnd),
     location: location ? unescapeICalText(location) : undefined,
+    transparency,
+    timeZone,
   };
 
   if (options?.includeParticipants) {
@@ -834,8 +974,12 @@ export function validateAttendeeEmail(email: string): void {
  * single-quote replacement matches Python icalendar/Outlook behavior.
  */
 export function quoteParamValue(value: string): string {
-  // Strip newlines to prevent iCal property injection via CN values
-  let cleaned = value.replace(/[\r\n]+/g, ' ');
+  // Strip newlines and remaining control characters to prevent iCal property
+  // injection via CN values (RFC 5545 QSAFE-CHAR excludes controls other than
+  // SP/HTAB).
+  let cleaned = value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ');
   // Replace literal double quotes with single quotes
   cleaned = cleaned.replace(/"/g, "'");
   // Quote if contains comma, semicolon, colon, or if the original had double quotes
@@ -851,12 +995,14 @@ export function quoteParamValue(value: string): string {
  * 1. Date-only (2026-04-01) → DTXXX;VALUE=DATE:20260401
  * 2. Floating time (2026-03-20T09:30:00) → preserve original TZID
  * 3. UTC/offset (2026-03-20T09:30:00Z) → DTXXX:20260320T093000Z
+ * An explicit (normalized) timeZone tags floating times with that TZID instead of case 2.
  */
 function formatDateTimeProperty(
   propName: string,
   value: string,
   originalVevent: string | null,
-  lineEnding: string
+  lineEnding: string,
+  timeZone?: string
 ): { line: string; isDateOnly: boolean } {
   // Same guard as validateAndFormatICalDate (v1.9.3): reject control characters
   // outright so a hostile value can never reach the property-serialization paths.
@@ -867,7 +1013,7 @@ function formatDateTimeProperty(
     throw new Error(`${propName} contains control characters`);
   }
 
-  // Date-only
+  // Date-only (timeZone is ignored: all-day values cannot carry a TZID)
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const d = new Date(value);
     if (isNaN(d.getTime()) || !d.toISOString().startsWith(value)) {
@@ -880,6 +1026,9 @@ function formatDateTimeProperty(
   // Floating time (no offset, no Z)
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(value)) {
     const icalTime = value.replace(/[-:]/g, '');
+    if (timeZone) {
+      return { line: foldICalLine(`${propName};TZID=${timeZone}:${icalTime}`, lineEnding), isDateOnly: false };
+    }
     // Try to preserve original TZID
     if (originalVevent) {
       const rawLines = parseAllICalProperties(originalVevent, propName);
@@ -905,6 +1054,9 @@ function formatDateTimeProperty(
   }
 
   // UTC or offset — convert to UTC
+  if (timeZone) {
+    throw new Error(`${propName}: timeZone requires a local time without Z or offset (e.g. 2026-04-07T09:00:00), got ${value}`);
+  }
   return { line: foldICalLine(`${propName}:${toICalUTC(value)}`, lineEnding), isDateOnly: false };
 }
 
@@ -948,6 +1100,41 @@ function nextDay(dateStr: string): string {
 }
 
 /**
+ * Ensure DTEND is after DTSTART on the resulting VEVENT, including when only
+ * one of start/end was supplied and the other comes from the existing event.
+ * Fastmail rejects an event whose DTEND <= DTSTART with 403 valid-calendar-data;
+ * catching it here gives the caller an actionable error before any write.
+ */
+function validateDateTimeOrder(icalData: string): void {
+  const vevent = extractVEvent(icalData);
+  if (!vevent) return;
+  const rawStart = parseICalValue(vevent, 'DTSTART');
+  const rawEnd = parseICalValue(vevent, 'DTEND');
+  if (!rawStart || !rawEnd) return; // DURATION-based event or incomplete pair
+  const startIso = formatICalDate(rawStart);
+  const endIso = formatICalDate(rawEnd);
+  if (!startIso || !endIso) return;
+  const startDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(startIso);
+  const endDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(endIso);
+  if (startDateOnly !== endDateOnly) return; // type mismatch handled elsewhere
+  if (startDateOnly) {
+    if (startIso >= endIso) {
+      throw new Error(`DTEND must occur after DTSTART (start ${startIso}, end ${endIso}).`);
+    }
+    return;
+  }
+  const start = parseICalDateAsUTC(startIso);
+  const end = parseICalDateAsUTC(endIso);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
+  if (end.getTime() <= start.getTime()) {
+    throw new Error(
+      `DTEND must occur after DTSTART (start ${startIso}, end ${endIso}). ` +
+      `When moving an event past its existing end, provide both start and end.`,
+    );
+  }
+}
+
+/**
  * Parse an ISO-ish date/datetime string in a fixed UTC frame.
  * Naive datetimes ("2026-03-20T09:30:00") are interpreted as UTC — matching
  * rrule's naive-as-UTC convention — instead of the process's local timezone,
@@ -970,18 +1157,20 @@ export function parseICalDateAsUTC(iso: string): Date {
  * (and the recurring-event guard skipped) instead of the master.
  */
 export function normalizeMasterVEventFirst(icalData: string): string {
-  const vevents = icalData.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
-  if (vevents.length < 2) return icalData;
-  const first = vevents[0];
-  if (!first || !/^RECURRENCE-ID[;:]/m.test(first)) return icalData;
-  const master = vevents.find(v => !/^RECURRENCE-ID[;:]/m.test(v));
+  const spans = findICalComponentSpans(icalData, 'VEVENT');
+  if (spans.length < 2) return icalData;
+  const first = spans[0];
+  if (!/^RECURRENCE-ID[;:]/m.test(first.text)) return icalData;
+  const master = spans.find(span => !/^RECURRENCE-ID[;:]/m.test(span.text));
   if (!master) return icalData;
-  // Swap the two blocks. Function replacements avoid `$`-pattern expansion.
-  const SENTINEL = '\u0000MASTER-VEVENT\u0000';
-  let out = icalData.replace(master, () => SENTINEL);
-  out = out.replace(first, () => master);
-  out = out.replace(SENTINEL, () => first);
-  return out;
+  // Swap the two blocks in place, preserving all surrounding text and line endings.
+  return icalData.slice(0, first.start) + master.text +
+    icalData.slice(first.end, master.start) + first.text +
+    icalData.slice(master.end);
+}
+
+function isRecurringVEvent(vevent: string | null | undefined): boolean {
+  return !!vevent && (/^RRULE[;:]/m.test(vevent) || /^RDATE[;:]/m.test(vevent));
 }
 
 /**
@@ -991,17 +1180,25 @@ export function normalizeMasterVEventFirst(icalData: string): string {
  * single Response or an array; treats a missing status as success (older tsdav
  * shapes) but fails loudly on any status outside 2xx.
  */
-function assertDavOk(resp: unknown, action: string): void {
+async function assertDavOk(resp: unknown, action: string): Promise<void> {
   const responses = Array.isArray(resp) ? resp : [resp];
   for (const r of responses) {
     const status = (r as any)?.status;
     const ok = (r as any)?.ok;
-    if (typeof status === 'number' && (status < 200 || status >= 300)) {
-      throw new Error(`Failed to ${action}: server returned ${status}${(r as any)?.statusText ? ' ' + (r as any).statusText : ''}`);
+    const statusBad = typeof status === 'number' && (status < 200 || status >= 300);
+    if (!statusBad && ok !== false) continue;
+    let detail = '';
+    try {
+      if (typeof (r as any)?.text === 'function') {
+        const body = await (r as any).text();
+        const m = String(body).match(/<(?:[A-Za-z0-9]+:)?responsedescription[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9]+:)?responsedescription>/i);
+        if (m && m[1].trim()) detail = ` — ${m[1].trim()}`;
+      }
+    } catch { /* body unavailable/consumed */ }
+    if (statusBad) {
+      throw new Error(`Failed to ${action}: server returned ${status}${(r as any)?.statusText ? ' ' + (r as any).statusText : ''}${detail}`);
     }
-    if (ok === false) {
-      throw new Error(`Failed to ${action}: server rejected the request`);
-    }
+    throw new Error(`Failed to ${action}: server rejected the request${detail}`);
   }
 }
 
@@ -1025,6 +1222,7 @@ export class CalDAVCalendarClient {
       },
       authMethod: 'Basic',
       defaultAccountType: 'caldav',
+      fetch: noRedirectFetch,
     });
 
     await this.client.login();
@@ -1063,6 +1261,9 @@ export class CalDAVCalendarClient {
       );
     }
 
+    // Only expand explicitly bounded queries. Expanding a one-sided query with
+    // the legacy 1970/2099 defaults could materialize decades of occurrences.
+    const expandOccurrences = Boolean(startDate && endDate);
     const fetchOptions: any = {};
     if (startDate || endDate) {
       fetchOptions.timeRange = {
@@ -1071,13 +1272,34 @@ export class CalDAVCalendarClient {
       };
     }
 
+    if (expandOccurrences) fetchOptions.expand = true;
+
     const allEvents: CalendarEvent[] = [];
     for (const cal of targetCalendars) {
       const objects = await client.fetchCalendarObjects({ calendar: cal, ...fetchOptions });
       for (const obj of objects) {
-        allEvents.push(parseCalendarObject(obj));
+        if (!expandOccurrences) {
+          // Preserve the historical series-level result for unbounded queries.
+          allEvents.push(parseCalendarObject(obj));
+          continue;
+        }
+        // RFC 4791 section 9.6.5: the server applies RRULE/RDATE/EXDATE and
+        // overridden instances, converts zoned date-times to UTC, and returns
+        // one VEVENT per occurrence (possibly many in the same resource).
+        const vevents = findICalComponentSpans(obj.data || '', 'VEVENT').map(span => span.text);
+        for (const vevent of vevents) {
+          if (parseICalValue(vevent, 'RRULE') || parseICalValue(vevent, 'RDATE')) {
+            throw new Error('CalDAV server returned an unexpanded recurrence for a bounded query');
+          }
+          const status = parseICalValue(vevent, 'STATUS');
+          if (status?.toUpperCase() === 'CANCELLED') continue;
+          const event = parseCalendarObject({ ...obj, data: vevent });
+          const recurrenceId = formatICalDate(parseICalValue(vevent, 'RECURRENCE-ID'));
+          if (recurrenceId) event.recurrenceId = recurrenceId;
+          if (status) event.status = status;
+          allEvents.push(event);
+        }
       }
-      if (allEvents.length >= limit) break;
     }
 
     // Sort by start date ascending
@@ -1093,19 +1315,33 @@ export class CalDAVCalendarClient {
       this.calendars = await client.fetchCalendars();
     }
 
+    const uidMatches: Array<{ obj: DAVCalendarObject; cal: any }> = [];
     for (const cal of this.calendars) {
       const objects = await client.fetchCalendarObjects({ calendar: cal });
       for (const obj of objects) {
         const vevent = extractVEvent(obj.data || '');
         if (!vevent) continue;
         const uid = parseICalValue(vevent, 'UID');
-        if (uid === eventId || obj.url === eventId) {
+        // An exact object URL is unambiguous; prefer it over UID lookup.
+        if (obj.url === eventId) {
           return obj;
+        }
+        if (uid === eventId) {
+          uidMatches.push({ obj, cal });
         }
       }
     }
 
-    return null;
+    if (uidMatches.length === 0) return null;
+    if (uidMatches.length === 1) return uidMatches[0].obj;
+
+    const candidates = uidMatches
+      .map(m => `${m.obj.url} in "${m.cal.displayName || 'Unnamed'}"`)
+      .join('; ');
+    throw new Error(
+      `Event ID '${eventId}' is ambiguous: it matches ${uidMatches.length} calendar events (${candidates}). ` +
+      `Pass the exact event URL as eventId to choose one.`
+    );
   }
 
   async getCalendarEventById(eventId: string): Promise<CalendarEvent> {
@@ -1126,6 +1362,8 @@ export class CalDAVCalendarClient {
     start: string;
     end: string;
     location?: string;
+    transparency?: 'OPAQUE' | 'TRANSPARENT';
+    timeZone?: string;
     participants?: Array<{ email: string; name?: string }>;
   }): Promise<string> {
     const client = await this.getClient();
@@ -1145,8 +1383,9 @@ export class CalDAVCalendarClient {
     const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
 
     // Format start/end with all-day event support
-    const startResult = formatDateTimeProperty('DTSTART', event.start, null, '\r\n');
-    const endResult = formatDateTimeProperty('DTEND', event.end, null, '\r\n');
+    const timeZone = event.timeZone ? normalizeTimeZone(event.timeZone) : undefined;
+    const startResult = formatDateTimeProperty('DTSTART', event.start, null, '\r\n', timeZone);
+    const endResult = formatDateTimeProperty('DTEND', event.end, null, '\r\n', timeZone);
 
     // Value type consistency check
     validateDateConsistency(
@@ -1174,6 +1413,11 @@ export class CalDAVCalendarClient {
     }
     if (event.location) {
       icalLines.push(foldICalLine(`LOCATION:${escapeICalText(event.location)}`));
+    }
+    // TRANSP (RFC 5545 §3.8.2.7) — whitelist the two legal values so nothing
+    // caller-supplied can be injected into the iCal body.
+    if (event.transparency) {
+      icalLines.push(`TRANSP:${normalizeTransparency(event.transparency)}`);
     }
 
     // Participant support
@@ -1210,7 +1454,7 @@ export class CalDAVCalendarClient {
       filename: `${uid}.ics`,
       iCalString: ical,
     });
-    assertDavOk(createResp, 'create calendar event');
+    await assertDavOk(createResp, 'create calendar event');
 
     return uid;
   }
@@ -1221,6 +1465,8 @@ export class CalDAVCalendarClient {
     start?: string;
     end?: string;
     location?: string;
+    transparency?: 'OPAQUE' | 'TRANSPARENT';
+    timeZone?: string;
     participants?: Array<{ email: string; name?: string }>;
     clearFields?: string[];
     confirmRecurring?: boolean;
@@ -1244,13 +1490,19 @@ export class CalDAVCalendarClient {
     if (fields.end !== undefined && !datePattern.test(fields.end) && !dateTimePattern.test(fields.end)) {
       throw new Error(`Invalid end date format: ${fields.end}. Expected ISO 8601 (e.g. 2026-04-07T14:00:00Z or 2026-04-07)`);
     }
+    // timeZone only tags the start/end passed in this call; it never re-tags existing times.
+    if (fields.timeZone !== undefined && fields.start === undefined && fields.end === undefined) {
+      throw new Error('timeZone requires start and/or end in the same update');
+    }
+    const timeZone = fields.timeZone !== undefined ? normalizeTimeZone(fields.timeZone) : undefined;
 
     // Validate clearFields: only the optional, string-settable, not-otherwise-
     // clearable fields may be cleared, and a field can't be both set and cleared.
-    const CLEARABLE_FIELDS = new Set(['description', 'location']);
+    const CLEARABLE_FIELDS = new Set(['description', 'location', 'transparency']);
     const providedStringFields = new Set<string>();
     if (fields.description !== undefined) providedStringFields.add('description');
     if (fields.location !== undefined) providedStringFields.add('location');
+    if (fields.transparency !== undefined) providedStringFields.add('transparency');
     validateClearFields(fields.clearFields, CLEARABLE_FIELDS, providedStringFields);
 
     const lineEnding = detectLineEnding(obj.data);
@@ -1270,12 +1522,12 @@ export class CalDAVCalendarClient {
     let data = normalizedData;
 
     // --- Recurring event guard ---
-    const hasRRule = /^RRULE[;:]/m.test(originalVevent);
+    const hasRecurrence = isRecurringVEvent(originalVevent);
     const isTimeChange = fields.start !== undefined || fields.end !== undefined;
 
-    if (hasRRule && isTimeChange) {
+    if (hasRecurrence && isTimeChange) {
       // Find exception VEVENTs (same UID, have RECURRENCE-ID)
-      const allVevents = data.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
+      const allVevents = findICalComponentSpans(data, 'VEVENT').map(span => span.text);
       const exceptions = allVevents.filter((v: string) => /^RECURRENCE-ID[;:]/m.test(v));
 
       if (exceptions.length > 0) {
@@ -1284,7 +1536,16 @@ export class CalDAVCalendarClient {
         const existingStart = parseICalValue(originalVevent, 'DTSTART');
         const newStartRaw = fields.start || (existingStart ? formatICalDate(existingStart) : undefined);
 
-        if (rruleLine && newStartRaw) {
+        if (!rruleLine) {
+          // RDATE-only recurrence cannot be expanded via rrule; require explicit
+          // confirmation before changing times of a series with exceptions.
+          if (!fields.confirmRecurring) {
+            throw new Error(
+              `This recurring event has ${exceptions.length} exception(s). ` +
+              `Changing start/end may invalidate them. Pass confirmRecurring: true to proceed.`
+            );
+          }
+        } else if (newStartRaw) {
           try {
             // Convert offset-bearing timestamps to UTC before passing to rrule
             let dtStartForRrule: string;
@@ -1307,8 +1568,11 @@ export class CalDAVCalendarClient {
               throw new Error('skip-pruning: sub-daily recurrence frequency');
             }
 
-            const orphanedDates: Date[] = [];
-            const validDates: Date[] = [];
+            // Pre-parse exception times so the work budget is checked before
+            // any rule.between() call. A coarse rule (DAILY/WEEKLY/MONTHLY/
+            // YEARLY) anchored far in the past with many exceptions still makes
+            // each between() iterate from DTSTART to the exception date.
+            const exceptionRecDates: Date[] = [];
             for (const excVevent of exceptions) {
               const recIdRaw = parseICalValue(excVevent, 'RECURRENCE-ID');
               if (!recIdRaw) continue;
@@ -1317,7 +1581,35 @@ export class CalDAVCalendarClient {
               // Parse naive datetimes as UTC to match rrule's naive-as-UTC
               // convention — new Date() would use the process's local TZ and
               // flag every valid exception as an orphan when TZ != UTC.
-              const recDate = parseICalDateAsUTC(recIdFormatted);
+              exceptionRecDates.push(parseICalDateAsUTC(recIdFormatted));
+            }
+
+            // Conservative occurrences-per-exception estimate: between()
+            // iterates forward from DTSTART, so budget the total across all
+            // exceptions and skip pruning when a hostile invitation would pin
+            // the CPU. Falling through leaves exceptions intact (no deletion).
+            const PRUNE_WORK_BUDGET = 50_000;
+            const dtstart = (rule as any).options?.dtstart as Date | undefined;
+            if (!dtstart || Number.isNaN(dtstart.getTime())) {
+              throw new Error('skip-pruning: recurrence start unavailable');
+            }
+            const intervalDays =
+              freq === RRule.YEARLY ? 365 :
+              freq === RRule.MONTHLY ? 28 :
+              freq === RRule.WEEKLY ? 7 :
+              1; // DAILY or unknown — most conservative (smallest interval)
+            let estimatedWork = 0;
+            for (const recDate of exceptionRecDates) {
+              const spanMs = Math.max(0, recDate.getTime() - dtstart.getTime());
+              estimatedWork += Math.max(1, Math.ceil(spanMs / (intervalDays * 86_400_000)));
+              if (estimatedWork > PRUNE_WORK_BUDGET) {
+                throw new Error('skip-pruning: recurrence work budget exceeded');
+              }
+            }
+
+            const orphanedDates: Date[] = [];
+            const validDates: Date[] = [];
+            for (const recDate of exceptionRecDates) {
               // Check if this recurrence-id still matches an occurrence
               const matches = rule.between(
                 new Date(recDate.getTime() - 1000),
@@ -1369,14 +1661,14 @@ export class CalDAVCalendarClient {
     }
 
     if (fields.start !== undefined) {
-      const result = formatDateTimeProperty('DTSTART', fields.start, originalVevent, lineEnding);
+      const result = formatDateTimeProperty('DTSTART', fields.start, originalVevent, lineEnding, timeZone);
       data = replaceICalProperty(data, 'DTSTART', result.line);
       startIsDateOnly = result.isDateOnly;
       timeChanged = true;
     }
 
     if (fields.end !== undefined) {
-      const result = formatDateTimeProperty('DTEND', fields.end, originalVevent, lineEnding);
+      const result = formatDateTimeProperty('DTEND', fields.end, originalVevent, lineEnding, timeZone);
       data = replaceICalProperty(data, 'DTEND', result.line);
       endIsDateOnly = result.isDateOnly;
       // Remove DURATION — DTEND and DURATION are mutually exclusive (RFC 5545 §3.6.1)
@@ -1400,15 +1692,23 @@ export class CalDAVCalendarClient {
     } else if (fields.start !== undefined && fields.end !== undefined) {
       validateDateConsistency(startIsDateOnly, endIsDateOnly, fields.start, fields.end);
     }
+    // Catch an updated start/end pair that leaves DTEND <= DTSTART (e.g. a
+    // start-only move past the existing end) before asking the server to store
+    // an invalid VEVENT.
+    validateDateTimeOrder(data);
 
     if (fields.location !== undefined) {
       const location = requireNonEmpty(fields.location, 'location');
       data = replaceICalProperty(data, 'LOCATION', fold(`LOCATION:${escapeICalText(location)}`));
     }
 
+    if (fields.transparency !== undefined) {
+      data = replaceICalProperty(data, 'TRANSP', `TRANSP:${normalizeTransparency(fields.transparency)}`);
+    }
+
     // Clear requested fields by removing the property line entirely.
     if (fields.clearFields && fields.clearFields.length > 0) {
-      const KEY_BY_FIELD: Record<string, string> = { description: 'DESCRIPTION', location: 'LOCATION' };
+      const KEY_BY_FIELD: Record<string, string> = { description: 'DESCRIPTION', location: 'LOCATION', transparency: 'TRANSP' };
       for (const field of fields.clearFields) {
         data = replaceICalProperty(data, KEY_BY_FIELD[field], null);
       }
@@ -1438,7 +1738,11 @@ export class CalDAVCalendarClient {
       // Add ORGANIZER if absent and participants are being added (RFC 5545 §3.8.4.1)
       if (fields.participants.length > 0 && !/^ORGANIZER[;:]/m.test(extractVEvent(data) || '')) {
         const caldavUsername = this.config.username;
-        if (!caldavUsername.includes('@')) {
+        // Same strict addr-spec validation as the create path: a username
+        // containing CR/LF, ';', or ':' would otherwise inject iCal lines.
+        try {
+          validateAttendeeEmail(caldavUsername);
+        } catch {
           throw new Error('Cannot add participants: CalDAV username is not an email address, required for ORGANIZER');
         }
         const displayName = resolveDisplayName(process.env.FASTMAIL_CALDAV_DISPLAY_NAME, caldavUsername);
@@ -1469,19 +1773,29 @@ export class CalDAVCalendarClient {
 
     obj.data = data;
     const updateResp = await client.updateCalendarObject({ calendarObject: obj });
-    assertDavOk(updateResp, 'update calendar event');
+    await assertDavOk(updateResp, 'update calendar event');
 
     return existingUid;
   }
 
-  async deleteCalendarEvent(eventId: string): Promise<void> {
+  async deleteCalendarEvent(eventId: string, confirmRecurring: boolean = false): Promise<void> {
     const client = await this.getClient();
     const obj = await this.findCalendarObjectByUID(eventId);
     if (!obj) {
       throw new Error(`Calendar event not found: ${eventId}`);
     }
 
+    const normalizedData = normalizeMasterVEventFirst(obj.data || '');
+    const vevent = extractVEvent(normalizedData);
+    const isRecurring = isRecurringVEvent(vevent);
+    if (isRecurring && !confirmRecurring) {
+      throw new Error(
+        `Event '${eventId}' is a recurring event; deleting it removes the entire series. ` +
+        `Pass confirmRecurring: true to confirm.`
+      );
+    }
+
     const deleteResp = await client.deleteCalendarObject({ calendarObject: obj });
-    assertDavOk(deleteResp, 'delete calendar event');
+    await assertDavOk(deleteResp, 'delete calendar event');
   }
 }

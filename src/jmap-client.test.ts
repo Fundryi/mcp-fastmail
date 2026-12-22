@@ -1,8 +1,8 @@
-import { describe, it, beforeEach, mock } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { homedir } from 'os';
 import { resolve, join, basename, sep } from 'path';
-import { JmapClient } from './jmap-client.js';
+import { JmapClient, type JmapRequest } from './jmap-client.js';
 import { FastmailAuth } from './auth.js';
 
 // ---------- helpers ----------
@@ -35,6 +35,25 @@ function stubMakeRequest(client: JmapClient, response: any) {
 }
 
 // ---------- tests ----------
+
+describe('Masked Email capability availability', () => {
+  for (const hasSessionCapability of [false, true]) {
+    it(`rejects unavailable ownership on the selected mail account (session capability: ${hasSessionCapability})`, async () => {
+      const client = makeClient();
+      const capability = 'https://www.fastmail.com/dev/maskedemail';
+      mock.method(client, 'getSession', async () => ({
+        apiUrl: 'https://api.example.com/jmap/api/', accountId: ACCOUNT_ID,
+        capabilities: hasSessionCapability ? { [capability]: {} } : {},
+        accounts: { other: { accountCapabilities: { [capability]: {} } } },
+        primaryAccounts: { [capability]: 'other' },
+      }));
+      const requests = mock.method(client, 'makeRequest', async () => { throw new Error('Unexpected write or ownership lookup'); });
+      await assert.rejects(client.createDraft({ from: 'mask@example.com', subject: 'Draft' }), /ownership lookup is unavailable/);
+      await assert.rejects(client.sendEmail({ from: 'mask@example.com', to: ['recipient@example.com'], subject: 'Message', textBody: 'Body' }), /ownership lookup is unavailable/);
+      assert.equal(requests.mock.callCount(), 0);
+    });
+  }
+});
 
 describe('createDraft', () => {
   let client: JmapClient;
@@ -452,7 +471,8 @@ describe('updateDraft', () => {
 
     const emailObj = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.draft;
     assert.equal(emailObj.htmlBody, undefined);
-    assert.deepEqual(emailObj.bodyValues, { text: { value: 'Plain only' } });
+    assert.deepEqual(emailObj.textBody.map((p: any) => p.partId), ['1']);
+    assert.deepEqual(emailObj.bodyValues, { '1': { value: 'Plain only' } });
   });
 
   it('preserves both bodies from their own parts on a subject-only edit', async () => {
@@ -475,9 +495,11 @@ describe('updateDraft', () => {
     await client.updateDraft('draft-1', { subject: 'New subject' });
 
     const emailObj = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.draft;
+    assert.deepEqual(emailObj.textBody.map((p: any) => p.partId), ['1']);
+    assert.deepEqual(emailObj.htmlBody.map((p: any) => p.partId), ['2']);
     assert.deepEqual(emailObj.bodyValues, {
-      text: { value: 'The text' },
-      html: { value: '<p>The html</p>' },
+      '1': { value: 'The text' },
+      '2': { value: '<p>The html</p>' },
     });
   });
 
@@ -502,7 +524,7 @@ describe('updateDraft', () => {
 
     const emailObj = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.draft;
     assert.equal(emailObj.bodyValues.text.value, 'NEW text');
-    assert.equal(emailObj.bodyValues.html.value, '<p>The html</p>');
+    assert.equal(emailObj.bodyValues['2'].value, '<p>The html</p>');
   });
 });
 
@@ -628,7 +650,10 @@ describe('sendDraft', () => {
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { list: [SENDABLE_DRAFT] }, 'getEmail']] };
       }
-      return { methodResponses: [['EmailSubmission/set', { created: { submission: { id: 'sub-1' } } }, 'submitDraft']] };
+      return { methodResponses: [
+        ['EmailSubmission/set', { created: { submission: { id: 'sub-1' } } }, 'submitDraft'],
+        ['Email/set', { updated: { 'draft-1': null } }, 'submitDraft'],
+      ] };
     });
 
     const subId = await client.sendDraft('draft-1');
@@ -818,6 +843,7 @@ describe('searchEmails', () => {
   });
 
   it('excludeDrafts adds notKeyword $draft to the server-side filter', async () => {
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX]);
     const makeReq = mock.method(client, 'makeRequest', async () => ({
       methodResponses: [
         ['Email/query', { ids: [] }, 'query'],
@@ -831,6 +857,7 @@ describe('searchEmails', () => {
   });
 
   it('includes drafts by default (no notKeyword in the filter)', async () => {
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX]);
     const makeReq = mock.method(client, 'makeRequest', async () => ({
       methodResponses: [
         ['Email/query', { ids: [] }, 'query'],
@@ -1279,6 +1306,43 @@ describe('sendEmail wildcard identity', () => {
   });
 });
 
+const WORK_MESSAGE = {
+  from: 'work@example.com',
+  to: ['bob@example.com'],
+  subject: 'Test',
+  textBody: 'Hello',
+  htmlBody: '<p>Hello</p>',
+};
+
+const EXACT_IDENTITY_CASES = [true, false].flatMap(signed => {
+  const exact = {
+    id: 'id-work',
+    name: 'Work Sender',
+    email: 'Work@example.com',
+    mayDelete: true,
+    textSignature: signed ? 'Work sign-off' : undefined,
+    htmlSignature: signed ? '<div>Work sign-off</div>' : undefined,
+  };
+  const label = `${signed ? 'signed' : 'unsigned'} case-insensitive exact identity`;
+  return [
+    { label: `${label} after wildcard`, exact, identities: async () => [SIGNED_IDENTITY, exact] },
+    { label: `${label} before wildcard`, exact, identities: async () => [exact, SIGNED_IDENTITY] },
+  ];
+});
+
+function assertWorkSender(draft: any, exact: (typeof EXACT_IDENTITY_CASES)[number]['exact']) {
+  assert.deepEqual(draft.from, [{ name: exact.name, email: WORK_MESSAGE.from }]);
+  assert.equal(draft.bodyValues.text.value, exact.textSignature ? `Hello\n\n${exact.textSignature}` : WORK_MESSAGE.textBody);
+  const html = draft.bodyValues.html.value;
+  if (exact.htmlSignature) {
+    assert.ok(html.startsWith(WORK_MESSAGE.htmlBody));
+    assert.ok(html.endsWith(exact.htmlSignature));
+    assert.ok(!html.includes(SIGNED_IDENTITY.htmlSignature));
+  } else {
+    assert.equal(html, WORK_MESSAGE.htmlBody);
+  }
+}
+
 describe('sendDraft wildcard identity', () => {
   let client: JmapClient;
 
@@ -1288,15 +1352,36 @@ describe('sendDraft wildcard identity', () => {
     mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, SENT_MAILBOX]);
   });
 
-  it('matches wildcard identity when draft has concrete from address', async () => {
+  function stubWorkDraft() {
     const wildcardDraft = { ...SENDABLE_DRAFT, from: [{ email: 'work@example.com' }] };
     const makeReq = mock.method(client, 'makeRequest', async (req: any) => {
       if (req.methodCalls[0][0] === 'Email/get') {
         return { methodResponses: [['Email/get', { list: [wildcardDraft] }, 'getEmail']] };
       }
-      return { methodResponses: [['EmailSubmission/set', { created: { submission: { id: 'sub-1' } } }, 'submitDraft']] };
+      return { methodResponses: [
+        ['EmailSubmission/set', { created: { submission: { id: 'sub-1' } } }, 'submitDraft'],
+        ['Email/set', { updated: { 'draft-1': null } }, 'submitDraft'],
+      ] };
     });
 
+    return makeReq;
+  }
+
+  for (const { label, exact, identities } of EXACT_IDENTITY_CASES) {
+    it(`submits with the ${label}`, async () => {
+      mock.method(client, 'getIdentities', identities);
+      const makeReq = stubWorkDraft();
+
+      await client.sendDraft('draft-1');
+
+      const submission = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.submission;
+      assert.equal(submission.identityId, exact.id);
+      assert.deepEqual(submission.envelope.mailFrom, { email: WORK_MESSAGE.from });
+    });
+  }
+
+  it('matches wildcard identity when draft has concrete from address', async () => {
+    const makeReq = stubWorkDraft();
     const subId = await client.sendDraft('draft-1');
     assert.equal(subId, 'sub-1');
 
@@ -1326,10 +1411,11 @@ describe('updateDraft wildcard identity', () => {
       return { methodResponses: [['Email/set', { newState: 'state-created', created: { draft: { id: 'draft-2' } } }, 'updateDraft']] };
     });
 
-    await client.updateDraft('draft-1', { from: 'new@example.com' });
+    await client.updateDraft('draft-1', { from: 'new@example.com', textBody: 'Updated body' });
 
     const emailObj = makeReq.mock.calls[1].arguments[0].methodCalls[0][1].create.draft;
     assert.deepEqual(emailObj.from, [{ name: 'Una Wilde', email: 'new@example.com' }]);
+    assert.equal(emailObj.bodyValues[emailObj.textBody[0].partId].value, 'Updated body');
   });
 
   it('preserves concrete from when updating without changing from', async () => {
@@ -1351,6 +1437,415 @@ describe('updateDraft wildcard identity', () => {
   });
 });
 
+// ---------- identity signatures ----------
+
+const SIGNED_IDENTITY = {
+  id: 'id-signed',
+  name: 'Team Example',
+  email: '*@example.com',
+  mayDelete: true,
+  textSignature: 'Best Regards, \n\nThe Example Team.\n\n\n',
+  htmlSignature: '<div><span>The Example Team.</span></div>',
+};
+
+// Fastmail stores these placeholders for an identity whose signature was never set.
+const BLANK_SIGNATURE_IDENTITY = {
+  ...SIGNED_IDENTITY,
+  textSignature: '\n',
+  htmlSignature: '<div><br></div><div><br></div>',
+};
+
+function enableAutoSignatureForTests() {
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    previous = process.env.FASTMAIL_AUTO_SIGNATURE;
+    process.env.FASTMAIL_AUTO_SIGNATURE = '1';
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env.FASTMAIL_AUTO_SIGNATURE;
+    else process.env.FASTMAIL_AUTO_SIGNATURE = previous;
+  });
+}
+
+describe('sendEmail identity signature', () => {
+  enableAutoSignatureForTests();
+  let client: JmapClient;
+
+  beforeEach(() => {
+    client = makeClient();
+    mock.method(client, 'getIdentities', async () => [SIGNED_IDENTITY]);
+    mock.method(client, 'getMailboxes', async () => [DRAFTS_MAILBOX, SENT_MAILBOX]);
+  });
+
+  for (const { label, exact, identities } of EXACT_IDENTITY_CASES) {
+    it(`sendEmail uses the ${label} for sender, submission and signatures`, async () => {
+      mock.method(client, 'getIdentities', identities);
+      const makeReq = stubSend(client);
+
+      await client.sendEmail(WORK_MESSAGE);
+
+      const [email, submit] = makeReq.mock.calls[0].arguments[0].methodCalls;
+      assertWorkSender(email[1].create.draft, exact);
+      assert.equal(submit[1].create.submission.identityId, exact.id);
+    });
+
+    it(`createDraft uses the ${label} for sender and signatures`, async () => {
+      mock.method(client, 'getIdentities', identities);
+      const makeReq = mock.method(client, 'makeRequest', async () => ({
+        methodResponses: [['Email/set', { created: { draft: { id: 'draft-1' } } }, 'createDraft']],
+      }));
+
+      await client.createDraft(WORK_MESSAGE);
+
+      assertWorkSender(makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft, exact);
+    });
+  }
+
+  function stubSend(c: JmapClient) {
+    return mock.method(c, 'makeRequest', async () => ({
+      methodResponses: [
+        ['Email/set', { created: { draft: { id: 'email-new' } } }, 'createEmail'],
+        ['EmailSubmission/set', { created: { submission: { id: 'sub-1' } } }, 'submitEmail'],
+      ],
+    }));
+  }
+
+  for (const value of [undefined, '0', 'garbage']) {
+    it(`leaves both bodies untouched when FASTMAIL_AUTO_SIGNATURE is ${value ?? 'unset'}`, async () => {
+      if (value === undefined) delete process.env.FASTMAIL_AUTO_SIGNATURE;
+      else process.env.FASTMAIL_AUTO_SIGNATURE = value;
+      const makeReq = stubSend(client);
+      const textBody = 'Hello  \n';
+      const htmlBody = '<div>Hello</div>\n';
+
+      await client.sendEmail({ to: ['bob@example.com'], subject: 'Test', textBody, htmlBody });
+
+      const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+      assert.equal(draft.bodyValues.text.value, textBody);
+      assert.equal(draft.bodyValues.html.value, htmlBody);
+    });
+  }
+
+  it('appends the identity signature to both bodies when FASTMAIL_AUTO_SIGNATURE is 1', async () => {
+    const makeReq = stubSend(client);
+
+    await client.sendEmail({
+      to: ['bob@example.com'],
+      subject: 'Test',
+      textBody: 'Hello',
+      htmlBody: '<div>Hello</div>',
+      from: 'hello@example.com',
+    });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, `Hello\n\n${SIGNED_IDENTITY.textSignature}`);
+    assert.equal(draft.bodyValues.html.value, `<div>Hello</div>${SIGNED_IDENTITY.htmlSignature}`);
+  });
+
+  it('places the signature above the quoted original in the draft sent by sendEmail', async () => {
+    const makeReq = stubSend(client);
+
+    await client.sendEmail({
+      to: ['bob@example.com'],
+      subject: 'Re: Meeting',
+      textBody: 'Yes.\n\n> Does Monday work?',
+    });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, `Yes.\n\n${SIGNED_IDENTITY.textSignature}\n\n> Does Monday work?`);
+    assert.equal(draft.bodyValues.html, undefined);
+  });
+
+  it('keeps a text-only message text-only', async () => {
+    const makeReq = stubSend(client);
+
+    await client.sendEmail({ to: ['bob@example.com'], subject: 'Test', textBody: 'Hello' });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, `Hello\n\n${SIGNED_IDENTITY.textSignature}`);
+    assert.equal(draft.htmlBody, undefined);
+    assert.equal(draft.bodyValues.html, undefined);
+  });
+
+  it('leaves bodies untouched for an identity with blank signatures', async () => {
+    mock.method(client, 'getIdentities', async () => [BLANK_SIGNATURE_IDENTITY]);
+    const makeReq = stubSend(client);
+
+    await client.sendEmail({
+      to: ['bob@example.com'],
+      subject: 'Test',
+      textBody: 'Hello',
+      htmlBody: '<div>Hello</div>',
+    });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, 'Hello');
+    assert.equal(draft.bodyValues.html.value, '<div>Hello</div>');
+  });
+
+  it('does not double-sign a body the caller already signed', async () => {
+    const makeReq = stubSend(client);
+    const alreadySigned = `Hello\n\n${SIGNED_IDENTITY.textSignature}`;
+
+    await client.sendEmail({ to: ['bob@example.com'], subject: 'Test', textBody: alreadySigned });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, alreadySigned);
+  });
+});
+
+describe('createDraft identity signature', () => {
+  enableAutoSignatureForTests();
+  let client: JmapClient;
+
+  beforeEach(() => {
+    client = makeClient();
+    mock.method(client, 'getIdentities', async () => [SIGNED_IDENTITY]);
+  });
+
+  it('leaves the draft body untouched by default', async () => {
+    delete process.env.FASTMAIL_AUTO_SIGNATURE;
+    const makeReq = mock.method(client, 'makeRequest', async () => ({
+      methodResponses: [['Email/set', { created: { draft: { id: 'draft-9' } } }, 'createDraft']],
+    }));
+
+    await client.createDraft({ textBody: 'Hello' });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, 'Hello');
+  });
+
+  it('signs a draft, so reply_email with send=false is signed too', async () => {
+    const makeReq = mock.method(client, 'makeRequest', async () => ({
+      methodResponses: [['Email/set', { created: { draft: { id: 'draft-9' } } }, 'createDraft']],
+    }));
+
+    await client.createDraft({ to: ['bob@example.com'], subject: 'Test', textBody: 'Hello' });
+
+    const draft = makeReq.mock.calls[0].arguments[0].methodCalls[0][1].create.draft;
+    assert.equal(draft.bodyValues.text.value, `Hello\n\n${SIGNED_IDENTITY.textSignature}`);
+  });
+});
+
+describe('updateDraft identity signature', () => {
+  enableAutoSignatureForTests();
+  let client: JmapClient;
+
+  beforeEach(() => {
+    client = makeClient();
+    mock.method(client, 'getIdentities', async () => [SIGNED_IDENTITY]);
+  });
+
+  const ownedMask = 'mask@example.com';
+  const signedMultipart = {
+    ...EXISTING_DRAFT,
+    textBody: [{ partId: '1', type: 'text/plain' }],
+    htmlBody: [{ partId: '2', type: 'text/html' }],
+    bodyValues: {
+      '1': { value: 'Old message\n\nRegards,\nAlice\nme@example.com' },
+      '2': { value: '<p>Old message</p><div>Regards,<br>Alice<br>me@example.com</div>' },
+    },
+  };
+  const replacements = { textBody: 'New message', htmlBody: '<p>New message</p>' };
+
+  function stubEdit(c: JmapClient, existing: unknown) {
+    return mock.method(c, 'makeRequest', async (req: JmapRequest) => {
+      const [method, args] = req.methodCalls[0];
+      if (method === 'MaskedEmail/get') {
+        const list = [{ id: 'mask-1', email: ownedMask, state: 'enabled' }];
+        return { methodResponses: [['MaskedEmail/get', { accountId: ACCOUNT_ID, list }, 'maskedEmails']] };
+      }
+      if (method === 'Email/get') {
+        return { methodResponses: [['Email/get', { state: 'state-before', list: [existing] }, 'getEmail']] };
+      }
+      if (args.update) {
+        return { methodResponses: [['Email/set', { updated: { 'draft-1': null } }, 'trashOriginalDraft']] };
+      }
+      return { methodResponses: [['Email/set', { newState: 'state-created', created: { draft: { id: 'draft-2' } } }, 'updateDraft']] };
+    });
+  }
+
+  function createdDraft(makeReq: ReturnType<typeof stubEdit>) {
+    const createCall = makeReq.mock.calls
+      .flatMap(call => call.arguments[0].methodCalls)
+      .find(([method, args]) => method === 'Email/set' && args.create?.draft);
+    assert.ok(createCall, 'Expected an Email/set call creating the replacement draft');
+    return createCall[1].create.draft;
+  }
+
+  function requestedMethods(makeReq: ReturnType<typeof stubEdit>) {
+    return makeReq.mock.calls.flatMap(call => call.arguments[0].methodCalls.map(([method]) => method));
+  }
+
+  function assertNoWrites(makeReq: ReturnType<typeof stubEdit>) {
+    assert.deepEqual(requestedMethods(makeReq).filter(method => !method.endsWith('/get')), []);
+  }
+
+  async function expectReplacementRequired(
+    existing: unknown,
+    updates: Parameters<JmapClient['updateDraft']>[1],
+    ...missing: string[]
+  ) {
+    const makeReq = stubEdit(client, existing);
+    await assert.rejects(client.updateDraft('draft-1', updates), (error: Error) => {
+      assert.match(error.message, /replac/i);
+      for (const field of missing) assert.match(error.message, new RegExp(field, 'i'));
+      return true;
+    });
+    assertNoWrites(makeReq);
+  }
+
+  it('requires both replacements when changing addresses under the same wildcard identity', async () => {
+    await expectReplacementRequired(signedMultipart, { from: 'work@example.com' }, 'textBody', 'htmlBody');
+  });
+
+  for (const [field, type, key] of [['textBody', 'text/plain', 'text'], ['htmlBody', 'text/html', 'html']] as const) {
+    const parts = [{ partId: '1', type }];
+    const existing = {
+      ...EXISTING_DRAFT,
+      textBody: parts,
+      htmlBody: parts,
+      bodyValues: { '1': { value: 'Old message' } },
+    };
+
+    it(`requires ${field} even without a recognizable signature on the aliased part`, async () => {
+      mock.method(client, 'getIdentities', async () => [BLANK_SIGNATURE_IDENTITY]);
+      await expectReplacementRequired(existing, { from: 'work@example.com' }, field);
+    });
+
+    it(`accepts replacement of only the actual ${type} part when both lists alias it`, async () => {
+      const makeReq = stubEdit(client, existing);
+      await client.updateDraft('draft-1', { from: 'work@example.com', [field]: replacements[field] });
+      const draft = createdDraft(makeReq);
+      assert.deepEqual(Object.keys(draft.bodyValues), [key]);
+      assert.ok(draft.bodyValues[key].value.includes(replacements[field]));
+    });
+  }
+
+  it('preserves both signed bodies when only the sender address casing changes', async () => {
+    const makeReq = stubEdit(client, signedMultipart);
+    await client.updateDraft('draft-1', { from: 'ME@EXAMPLE.COM' });
+    const draft = createdDraft(makeReq);
+    assert.deepEqual(draft.textBody.map((p: any) => p.partId), ['1']);
+    assert.deepEqual(draft.htmlBody.map((p: any) => p.partId), ['2']);
+    assert.equal(draft.bodyValues['1'].value, signedMultipart.bodyValues['1'].value);
+    assert.equal(draft.bodyValues['2'].value, signedMultipart.bodyValues['2'].value);
+  });
+
+  it('allows a sender change without replacing bodies by default', async () => {
+    delete process.env.FASTMAIL_AUTO_SIGNATURE;
+    const makeReq = stubEdit(client, signedMultipart);
+    await client.updateDraft('draft-1', { from: 'work@example.com' });
+    const draft = createdDraft(makeReq);
+    assert.equal(draft.from[0].email, 'work@example.com');
+    assert.equal(draft.bodyValues['1'].value, signedMultipart.bodyValues['1'].value);
+    assert.equal(draft.bodyValues['2'].value, signedMultipart.bodyValues['2'].value);
+  });
+
+  describe('sender changes involving Masked Email', () => {
+    beforeEach(() => {
+      const capability = 'https://www.fastmail.com/dev/maskedemail';
+      mock.method(client, 'getIdentities', async () => [{ ...SIGNED_IDENTITY, email: IDENTITY.email }]);
+      mock.method(client, 'getSession', async () => ({
+        apiUrl: 'https://api.example.com/jmap/api/',
+        accountId: ACCOUNT_ID,
+        capabilities: { [capability]: {} },
+        accounts: { [ACCOUNT_ID]: { accountCapabilities: { [capability]: {} } } },
+        primaryAccounts: { [capability]: ACCOUNT_ID },
+      }));
+    });
+
+    for (const [previous, from] of [[IDENTITY.email, ownedMask], [ownedMask, IDENTITY.email]]) {
+      const existing = { ...signedMultipart, from: [{ email: previous }] };
+
+      for (const [updates, missing] of [
+        [{}, ['textBody', 'htmlBody']],
+        [{ textBody: replacements.textBody }, ['htmlBody']],
+        [{ htmlBody: replacements.htmlBody }, ['textBody']],
+      ] as const) {
+        it(`requires ${missing.join(' and ')} before changing ${previous} to ${from}`, async () => {
+          await expectReplacementRequired(existing, { from, ...updates }, ...missing);
+        });
+      }
+
+      it(`allows changing ${previous} to ${from} when both bodies are replaced`, async () => {
+        const makeReq = stubEdit(client, existing);
+        await client.updateDraft('draft-1', { from, ...replacements });
+        const draft = createdDraft(makeReq);
+        assert.equal(draft.from[0].email, from);
+        if (from === ownedMask) {
+          assert.deepEqual(draft.from, [{ email: ownedMask }]);
+          assert.equal(draft.bodyValues.text.value, replacements.textBody);
+          assert.equal(draft.bodyValues.html.value, replacements.htmlBody);
+        } else {
+          assert.equal(draft.bodyValues.text.value, `${replacements.textBody}\n\n${SIGNED_IDENTITY.textSignature}`);
+          assert.ok(draft.bodyValues.html.value.includes(replacements.htmlBody));
+          assert.ok(draft.bodyValues.html.value.includes(SIGNED_IDENTITY.htmlSignature));
+          assert.doesNotMatch(draft.bodyValues.html.value, /Alice/);
+        }
+      });
+    }
+
+    it('rejects an unowned mask before writing even when both bodies are replaced', async () => {
+      const makeReq = stubEdit(client, signedMultipart);
+      await assert.rejects(
+        client.updateDraft('draft-1', { from: 'unowned@example.com', ...replacements }),
+        /not verified for sending/,
+      );
+      assert.ok(requestedMethods(makeReq).includes('MaskedEmail/get'));
+      assertNoWrites(makeReq);
+    });
+  });
+
+  for (const { label, exact, identities } of EXACT_IDENTITY_CASES) {
+    it(`uses the ${label} when replacing from and both bodies`, async () => {
+      mock.method(client, 'getIdentities', identities);
+      const makeReq = stubEdit(client, EXISTING_DRAFT);
+
+      await client.updateDraft('draft-1', WORK_MESSAGE);
+
+      assertWorkSender(createdDraft(makeReq), exact);
+    });
+  }
+
+  it('leaves replaced bodies untouched by default', async () => {
+    delete process.env.FASTMAIL_AUTO_SIGNATURE;
+    const makeReq = stubEdit(client, { ...EXISTING_DRAFT, from: [{ email: 'hello@example.com' }] });
+
+    await client.updateDraft('draft-1', { textBody: 'Rewritten', htmlBody: '<p>Rewritten</p>' });
+
+    const draft = createdDraft(makeReq);
+    assert.equal(draft.bodyValues.text.value, 'Rewritten');
+    assert.equal(draft.bodyValues.html.value, '<p>Rewritten</p>');
+  });
+
+  it('re-signs a replaced body', async () => {
+    const makeReq = stubEdit(client, { ...EXISTING_DRAFT, from: [{ email: 'hello@example.com' }] });
+
+    await client.updateDraft('draft-1', { textBody: 'Rewritten' });
+
+    const draft = createdDraft(makeReq);
+    assert.equal(draft.bodyValues.text.value, `Rewritten\n\n${SIGNED_IDENTITY.textSignature}`);
+  });
+
+  it('carries an untouched body over verbatim on a subject-only edit', async () => {
+    const signedBody = `Old body\n\n${SIGNED_IDENTITY.textSignature}`;
+    const existing = {
+      ...EXISTING_DRAFT,
+      from: [{ email: 'hello@example.com' }],
+      bodyValues: { text: { value: signedBody } },
+    };
+    const makeReq = stubEdit(client, existing);
+
+    await client.updateDraft('draft-1', { subject: 'New subject' });
+
+    const draft = createdDraft(makeReq);
+    assert.equal(draft.bodyValues.text.value, signedBody);
+  });
+});
+
 // ---------- version sync ----------
 
 describe('version sync', () => {
@@ -1364,13 +1859,13 @@ describe('version sync', () => {
     const indexSrc = readFileSync(r(root, 'src', 'index.ts'), 'utf8');
     const lock = JSON.parse(readFileSync(r(root, 'package-lock.json'), 'utf8'));
 
-    const indexMatch = indexSrc.match(/version:\s*'([^']+)'/);
-    assert.ok(indexMatch, 'Could not find version string in index.ts');
+    const indexMatch = indexSrc.match(/export const SERVER_VERSION = '([^']+)'/);
+    assert.ok(indexMatch, 'Could not find SERVER_VERSION string in index.ts');
 
     assert.equal(pkg.version, manifest.version, 'package.json and manifest.json versions must match');
     assert.equal(pkg.version, indexMatch[1], 'package.json and index.ts versions must match');
     // The lockfile carries the version in two places (root and the "" package
-    // entry); a bump that misses either would ship a mismatched .dxt.
+    // entry); a bump that misses either would ship a mismatched .mcpb.
     assert.equal(pkg.version, lock.version, 'package.json and package-lock.json versions must match');
     assert.equal(pkg.version, lock.packages['']?.version, 'package.json and package-lock.json root package versions must match');
   });

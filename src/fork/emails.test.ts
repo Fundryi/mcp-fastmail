@@ -51,6 +51,7 @@ describe('fork emails tools', () => {
   });
 
   it('list_emails defaults include mailboxIds and cap limit at 500', async () => {
+    mock.method(client, 'getMailboxes', async () => []);
     const requests = stub(client, () => ({ ids: [], total: 0, list: [] }));
     await run('list_emails', { limit: 9999 }, client);
     const [q, g] = requests[0].methodCalls;
@@ -90,7 +91,8 @@ describe('fork emails tools', () => {
     assert.deepEqual(f, {
       operator: 'AND',
       conditions: [
-        { subject: 'x', inMailboxOtherThan: ['mb-2', 'mb-3'] },
+        { subject: 'x' },
+        { operator: 'NOT', conditions: [{ operator: 'OR', conditions: [{ inMailbox: 'mb-2' }, { inMailbox: 'mb-3' }] }] },
         { operator: 'OR', conditions: [{ inMailbox: 'mb-1' }, { inMailbox: 'mb-2' }, { inMailbox: 'mb-3' }] },
       ],
     });
@@ -105,6 +107,22 @@ describe('fork emails tools', () => {
     assert.equal(q[1].limit, 10);
     assert.equal(r.total, 7);
   });
+
+  for (const [name, args] of [['list_emails', {}], ['advanced_search', { subject: 'x' }]] as const) {
+    it(`${name} leaves out Trash and Spam and says how many matches sit there`, async () => {
+      mock.method(client, 'getMailboxes', async () => [{ id: 'mb-trash', name: 'Trash', role: 'trash' }, { id: 'mb-junk', name: 'Spam', role: 'junk' }]);
+      const requests = stub(client, (m, a) => m === 'Email/query'
+        ? { ids: [], total: JSON.stringify(a.filter).includes('"NOT"') ? 0 : 3 } : { list: [] });
+      const hidden: any = await run(name, args, client);
+      assert.match(JSON.stringify(requests[0].methodCalls[0][1].filter), /"operator":"NOT".*mb-trash.*mb-junk/);
+      assert.match(JSON.stringify(hidden.notes), /3/);
+      for (const extra of [{ includeTrashSpam: true }, { mailboxId: 'mb-1' }]) {
+        requests.length = 0;
+        await run(name, { ...args, ...extra }, client);
+        assert.doesNotMatch(JSON.stringify(requests[0].methodCalls[0][1].filter), /mb-trash/);
+      }
+    });
+  }
 
   it('summarize_mailbox pages and aggregates', async () => {
     const page = (position: number) => Array.from({ length: position === 0 ? 500 : 2 }, (_, i) => ({

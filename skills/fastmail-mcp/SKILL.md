@@ -31,8 +31,8 @@ Contacts and calendars have their own tools (`list_contacts`,
 `search_contacts`, `list_calendars`, `list_calendar_events` and their
 create, update and delete siblings). Check your tool list for the rest.
 
-Every local tool carries `readOnlyHint` from the server's own read/write
-classification, the same flag `FASTMAIL_READ_ONLY` uses. Read-hinted tools
+Every local tool carries `readOnlyHint`, which matches what
+`FASTMAIL_READ_ONLY` refuses. Read-hinted tools
 leave mail and settings alone; call them freely. Every other tool writes,
 so follow the write rules below. `validate_sieve` counts as a write: it
 uploads a temporary blob to validate, though it creates no script. [docs/TOOLS.md](../../docs/TOOLS.md) marks
@@ -42,8 +42,8 @@ own server gives them.
 Your tool list is what this server offers; it is the same with
 `FASTMAIL_READ_ONLY` on or off. A listed tool can still refuse. Read-only
 mode blocks every write-classified tool, its `dryRun` preview,
-`validate_sieve` and every form of `download_attachment` included. Sieve, quota and vacation tools refuse on
-a token without that scope. `official_*` tools appear only with a working
+`validate_sieve` and every form of `download_attachment` included. Sieve, quota and vacation tools refuse,
+because Fastmail offers no API token scope for them. `official_*` tools appear only with a working
 second token of type MCP.
 
 ## How Fastmail is shaped
@@ -63,10 +63,11 @@ second token of type MCP.
 - Identities: `list_identities`. A `*@domain` identity is a catch-all.
   `list_aliases_with_usage` counts current mail with each identity's address
   in To; it is not a delivery history.
-- `get_session` shows what the API token can reach. A normal token has mail,
-  submission, contacts and masked email. Sieve, quota and vacation responder
-  are usually missing; those tools refuse and name the capability. Retry only
-  after the token gains the scope.
+- `get_session` shows what the API token can reach. Mail, submission, contacts
+  and masked email are scopes the user picks when creating the token; a tool
+  that lacks one refuses with `likelyMissingScope`, and a new token fixes it.
+  Sieve, quota and the vacation responder are not offered for API tokens, so a
+  new token does not help; point the user to the web app.
 - `snooze_email` needs a mailbox with role `snoozed`. Fastmail creates it the
   first time snooze is used in the web app.
 
@@ -85,9 +86,20 @@ second token of type MCP.
 | What is new since the last sweep | `get_changes` with the saved states | listing everything again |
 | Attachments of one type in a folder | `list_attachments` with `path` and `type` | `get_email_attachments` per mail |
 | Duplicate mails | `find_duplicates` | comparing search results by hand |
-| Results without bodies or previews | `list_emails_metadata`, `search_emails_metadata`, `advanced_search_metadata`, `get_email_metadata`, `get_thread_metadata`. Fields vary: only `get_email_metadata` includes folder ids; `search_emails_metadata` takes plain text and still matches bodies on the server | the body-bearing twin of each |
+| Results without bodies or previews | `list_emails_metadata`, `search_emails_metadata`, `advanced_search_metadata`, `get_email_metadata`, `get_thread_metadata`. `search_emails_metadata` takes plain text and still matches bodies on the server | the body-bearing twin of each |
 
-`excludeMailboxIds` in `advanced_search` expands with `includeChildren` too.
+`excludeMailboxIds` in `advanced_search` leaves out mail that is in any listed
+folder, and expands with `includeChildren` too.
+
+**Trash and Spam.** `list_emails`, `search_emails`, `advanced_search`,
+`get_recent_emails` and their `*_metadata` twins leave both out unless you name
+a mailbox or pass `includeTrashSpam: true`. When nothing else matches, `notes`
+says how many matches sit there. Bulk `filter` selections, `summarize_mailbox`,
+`find_duplicates` and `extract_codes` include both, so a bulk dry run can count
+more mail than the search you ran before it.
+
+`get_email` returns the text body; pass `includeHtml: true` when you need the
+HTML. Mail without a text body returns its HTML by itself.
 
 ## Search in one string
 
@@ -158,9 +170,16 @@ and you ask the user before passing it:
 - `unsubscribe`: without `confirm` it only reports the options; with it, it
   sends the one-click request. Inspect first.
 
-Contact and calendar deletes (`delete_contact`, `delete_calendar_event`) have
-no server gate; get the user's decision before calling. Ordinary single
+Contact and calendar deletes (`delete_contact`, `delete_calendar_event`) are
+permanent; get the user's decision before calling. Deleting a repeating event
+removes the whole series and needs `confirmRecurring: true`. Ordinary single
 writes (move one mail, create one folder) need no dry run and no confirm.
+
+With `FASTMAIL_REQUIRE_CONFIRM` set on the server, these also refuse until
+`confirm: true`: `send_email`, `reply_email` when it sends, `forward_email`,
+`send_draft`, `delete_email`, `bulk_delete`, `delete_contact`,
+`delete_calendar_event`, and a `download_attachment` or
+`save_attachment_to_webdav` that would overwrite a file.
 
 `create_mailbox` and `update_mailbox` take `name`, `parentId`,
 `isSubscribed`, `sortOrder` and raw properties in `extra`. Fastmail rejects
@@ -210,6 +229,14 @@ Dry run first. This replaces all folder memberships.
 against the original To and Cc addresses, catch-all included. Pass
 `fromEmail` to override.
 
+**Send from a Masked Email address.** Pass the address as `fromEmail` in
+`send_email`, `reply_email` or `forward_email`, or as `from` in
+`create_draft` or `edit_draft`. The server checks that the account owns it. The first send
+from it creates a lasting sending identity for that address; a draft does not.
+
+**Signatures.** The descriptions of the sending tools say whether automatic
+signatures are on. When they are, leave out a sign-off.
+
 **Send later.** `send_email` with `sendAt` in ISO 8601 UTC. `list_scheduled`
 shows it. `cancel_send` with the submission id stops it.
 
@@ -245,12 +272,14 @@ registered secrets are redacted, including in nested fields.
 
 | Body | Meaning | Do this |
 |---|---|---|
-| `{ "error": "... is required" }` | An argument is missing or wrong | Fix the named argument and call again |
+| `{ "error" }` alone | An argument is missing, wrong or unknown to the tool | Fix the named argument and call again |
 | `{ "error", "jmap": { "type", "description"?, "detail"? } }` | Fastmail refused the request, or a bulk run failed part way (`detail` holds what landed) | Read `jmap.type`. `invalidProperties` means the field cannot be set over JMAP; do not retry |
 | `{ "error", "count", "threshold" }` | A bulk call is above the confirm threshold | Show the user the count. Pass `confirm: true` only after they agree |
-| `{ "error", "needsConfirm": true }` | A destructive folder change, a Sieve overwrite or activation | Ask the user. Pass `confirm: true` only after they agree |
+| `{ "error", "needsConfirm": true }` | A destructive folder change, a Sieve overwrite or activation, or any send, delete or overwrite with `FASTMAIL_REQUIRE_CONFIRM` set | Ask the user. Pass `confirm: true` only after they agree |
 | `{ "error", "readOnly": true }` | The server runs with `FASTMAIL_READ_ONLY` | Stop writing. Tell the user |
-| `{ "error", "capability", "likelyMissingScope" }` | The token has no scope for this | Check `get_session`. Retry only after the scope is added; see the table below |
+| `{ "error", "sent": true, "submissionId", "emailId" }` | The mail went out; only its move to Sent failed | Never send it again. Tell the user, and check the mail with `get_email` |
+| `{ "error", "capability", "likelyMissingScope" }` | The token lacks a scope it could have | The user creates a token with that scope |
+| `{ "error", "capability" }` without a scope | Fastmail does not offer this for API tokens | Do not retry; see the table below |
 | `{ "error", "official": true }` | Fastmail's own MCP server returned an error | Read `error` for the remote message with credentials redacted |
 
 Only an unknown tool name comes back as a protocol error (code `-32602`).
@@ -267,7 +296,7 @@ does not prove the write failed. Never resend a mail without checking.
 | Want | Reality | Instead |
 |---|---|---|
 | Folder colour | Not in JMAP. Server rejects the property | Web app |
-| Sieve rules | No sieve capability on API tokens | Web app, rules editor |
+| Sieve rules, quota, vacation responder | Fastmail offers no API token scope for them | Web app |
 | Identity link on a folder | Read-only over JMAP | Web app, folder settings |
 | DKIM, MX status | No API | DNS lookup on the domain |
 | Notes, email memos, company directory, RSVP | Not in JMAP token scopes | `official_*` tools, when a second token of type MCP is set and they appear in the list |

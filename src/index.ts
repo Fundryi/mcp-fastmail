@@ -1,43 +1,48 @@
 #!/usr/bin/env node
-// SDK v2. The aliases keep upstream's v1 names so the body below merges cleanly.
-import {
-  McpServer,
-  ProtocolErrorCode as ErrorCode,
-  ProtocolError as McpError,
-  type CallToolRequest,
-} from '@modelcontextprotocol/server';
-import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
+import { McpServer, ProtocolError, ProtocolErrorCode, type CallToolRequest } from '@modelcontextprotocol/server';
 import { FastmailAuth, FastmailConfig } from './auth.js';
-import { JmapClient, QueryResult } from './jmap-client.js';
+import { JmapClient, QueryResult, PostSendCleanupError } from './jmap-client.js';
 import { ContactsCalendarClient } from './contacts-calendar.js';
 import { CalDAVCalendarClient } from './caldav-client.js';
 import { WebDAVFilesClient, filesAvailabilitySection } from './webdav-files-client.js';
 import { validateHttpsUrl } from './url-validation.js';
-import { coerceRecipients, coerceStringArray, coerceBool, redactBearerTokens, registerSecret } from './coerce.js';
+import { autoSignatureEnabled } from './signature.js';
+import { coerceRecipients, coerceStringArray, coerceStrictBool, redactBearerTokens, registerSecret } from './coerce.js';
+import { resolveReplyRecipients, shouldSendReply } from './reply.js';
+import { confirmationRequired, requireConfirmation } from './confirm.js';
+import { applyToolPolicy } from './tool-policy.js';
+import { buildMailboxPathMap } from './email-format.js';
+import { pathToFileURL } from 'node:url';
+import { lstatSync, realpathSync } from 'node:fs';
 import { mergeForkTools, runForkTool, guardReadOnly, toToolError } from './fork/index.js';
 import { INSTRUCTIONS } from './fork/instructions.js';
-import { attachSkills } from './fork/skills.js';
+import { PREFIX as OFFICIAL_PREFIX } from './fork/official.js';
+import { skillExtensions } from './fork/skills.js';
 
 const STDIO_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 
+export const SERVER_VERSION = '1.17.1';
+
 // serveStdio may build more than one instance per process (a discarded probe,
 // then the real one), so the server is made by a factory, not once.
-function buildServer(): McpServer {
+export function buildServer(): McpServer {
   const server = new McpServer(
     {
       name: 'fastmail-mcp',
-      version: '1.13.4',
+      version: SERVER_VERSION,
     },
     {
       capabilities: {
         tools: { listChanged: false },
       },
       instructions: INSTRUCTIONS,
+      extensions: skillExtensions,
     }
   );
+  if (skillExtensions.length) server.server.registerCapabilities({ resources: { listChanged: false } });
   server.server.setRequestHandler('tools/list', listToolsHandler);
   server.server.setRequestHandler('tools/call', callToolHandler);
-  attachSkills(server);
   return server;
 }
 
@@ -69,8 +74,8 @@ function getAuthConfig(): FastmailConfig {
   ]);
   const apiToken = tokenInfo.value;
   if (!apiToken) {
-    throw new McpError(
-      ErrorCode.InvalidRequest,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidRequest,
       'FASTMAIL_API_TOKEN environment variable is required'
     );
   }
@@ -179,6 +184,14 @@ function initializeWebDAVClient(): WebDAVFilesClient | null {
   return webdavClient;
 }
 
+// Development/testing-only tools (currently test_bulk_operations) are hidden
+// from tools/list and availability unless explicitly enabled.
+function testToolsEnabled(): boolean {
+  const raw = process.env.FASTMAIL_ENABLE_TEST_TOOLS;
+  if (typeof raw !== 'string') return false;
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
 function getDownloadDir(): string | undefined {
   return findEnvValue([
     'FASTMAIL_DOWNLOAD_DIR',
@@ -186,6 +199,20 @@ function getDownloadDir(): string | undefined {
     'USER_CONFIG_fastmail_download_dir',
     'fastmail_download_dir',
   ]).value;
+}
+
+// Best-effort preflight for the confirmation gate: does savePath name an
+// existing entry inside the download directory? Errors here (invalid path,
+// missing file) are left for the real download path to report.
+function savePathExists(savePath: unknown): boolean {
+  if (typeof savePath !== 'string' || !savePath) return false;
+  try {
+    const target = JmapClient.validateSavePath(savePath, getDownloadDir());
+    lstatSync(target);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // Clamp a caller-supplied limit into [1, max], tolerating string and NaN input
@@ -201,19 +228,26 @@ function clampLimit(value: unknown, fallback: number, max: number): number {
 // keeping output byte-identical for paths that never had one (CalDAV, contacts
 // fallback).
 function formatQueryResult(result: QueryResult): string {
-  const { items, total } = result;
-  if (total != null) {
-    return JSON.stringify({ total, items }, null, 2);
+  const { items, total, notes } = result;
+  if (total != null || (notes && notes.length > 0)) {
+    return JSON.stringify({ ...(total != null && { total }), items, ...(notes?.length && { notes }) }, null, 2);
   }
   return JSON.stringify(items, null, 2);
 }
 
-const listToolsHandler = async () => {
-  return {
-    tools: await mergeForkTools([
+function buildToolDefinitions(): any[] {
+  const signaturesEnabled = autoSignatureEnabled();
+  const signatureNote = signaturesEnabled
+    ? ' Automatic signatures are enabled (FASTMAIL_AUTO_SIGNATURE). The sending identity\'s configured signature is appended only if nonblank for the body part\'s format. Avoid duplicate sign-offs in signed parts.'
+    : ' Automatic signatures are disabled (FASTMAIL_AUTO_SIGNATURE).';
+  const editSignatureNote = signaturesEnabled
+    ? ' Only replaced body parts are signed. When changing the sender, replace every existing body part to avoid retaining old signatures.'
+    : '';
+  const confirmRequired = confirmationRequired();
+  const tools = [
       {
         name: 'list_mailboxes',
-        description: 'List mailboxes in the Fastmail account. By default returns all mailboxes with full metadata; on accounts with hundreds of mailboxes the full result can exceed the MCP tool result window. Use `properties: ["id","name","parentId"]` for a slim view, and/or `parentId` to filter to one level of children.',
+        description: 'List mailboxes in the Fastmail account. Every mailbox includes a `path` (e.g. "Gillhome.org/Catch-All") to disambiguate duplicate leaf names. Default output omits the bulky `myRights` field (pass it in `properties` if needed); on accounts with hundreds of mailboxes the full result can exceed the MCP tool result window. Use `properties: ["id","name","parentId"]` for a slim view, and/or `parentId` to filter to one level of children.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -263,13 +297,13 @@ const listToolsHandler = async () => {
       },
       {
         name: 'list_emails',
-        description: 'List emails from a mailbox. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'List emails from a mailbox. Without mailboxId, searches all folders except Trash and Spam (set includeTrashSpam=true to include them). Each result includes mailboxIds/mailboxPaths, cleaned previews, and only meaningful keywords. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
             mailboxId: {
               type: 'string',
-              description: 'ID of the mailbox to list emails from (optional, defaults to all)',
+              description: 'ID of the mailbox to list emails from (optional, defaults to all except Trash and Spam)',
             },
             limit: {
               type: ['number', 'string'],
@@ -279,19 +313,23 @@ const listToolsHandler = async () => {
             ascending: {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
+            },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include Trash and Spam when mailboxId is omitted (default: false; Trash and Spam are excluded)',
             },
           },
         },
       },
       {
         name: 'list_emails_metadata',
-        description: 'Same as list_emails (lists emails from a mailbox, optionally filtered by mailboxId, with paging and sort) but returns ONLY metadata fields on each result — id, threadId, subject, from, to, replyTo, receivedAt, hasAttachment, keywords. Does NOT return preview or any body-derived content. Use in privacy-sensitive flows where the workflow needs only the envelope (e.g. customer-mail least-privilege scans, or any caller forbidden from ingesting message bodies). Pair with get_email_metadata for follow-up lookups that should also stay header-only. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'Same as list_emails (lists emails from a mailbox, optionally filtered by mailboxId, with paging and sort; Trash and Spam excluded by default when mailboxId is omitted) but returns ONLY metadata fields on each result — id, threadId, mailboxIds, mailboxPaths, subject, from, to, replyTo, receivedAt, hasAttachment, keywords (internal $x-* keywords removed). Does NOT return preview or any body-derived content. Use in privacy-sensitive flows where the workflow needs only the envelope (e.g. customer-mail least-privilege scans, or any caller forbidden from ingesting message bodies). Pair with get_email_metadata for follow-up lookups that should also stay header-only. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
             mailboxId: {
               type: 'string',
-              description: 'ID of the mailbox to list emails from (optional, defaults to all)',
+              description: 'ID of the mailbox to list emails from (optional, defaults to all except Trash and Spam)',
             },
             limit: {
               type: ['number', 'string'],
@@ -302,18 +340,26 @@ const listToolsHandler = async () => {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
             },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include Trash and Spam when mailboxId is omitted (default: false; Trash and Spam are excluded)',
+            },
           },
         },
       },
       {
         name: 'get_email',
-        description: 'Get a specific email by ID',
+        description: 'Get a specific email by ID. Returns the text body by default and omits htmlBody/HTML body values when a usable text body exists; pass includeHtml=true to also receive HTML. HTML is returned automatically when the email has no usable text body. Includes mailboxIds/mailboxPaths (folder locations), cleaned previews, and meaningful keywords only.',
         inputSchema: {
           type: 'object',
           properties: {
             emailId: {
               type: 'string',
               description: 'ID of the email to retrieve',
+            },
+            includeHtml: {
+              type: 'boolean',
+              description: 'Include htmlBody and HTML body values (default: false; HTML is still returned automatically when there is no usable text body)',
             },
           },
           required: ['emailId'],
@@ -322,10 +368,11 @@ const listToolsHandler = async () => {
           // Raise the per-tool result size limit honoured by Claude Code
           // (v2.1.91+) and other MCP clients that respect this annotation.
           // get_email returns the full Email object including textBody/
-          // htmlBody/bodyValues/attachments — promotional newsletters and
-          // policy-update emails routinely exceed the default ~25KB inline
-          // budget and get spilled to a temp file by the harness, which
-          // then forces the caller to do its own file-read recovery.
+          // bodyValues/attachments (and htmlBody when requested or text is
+          // absent) — promotional newsletters and policy-update emails
+          // routinely exceed the default ~25KB inline budget and get spilled
+          // to a temp file by the harness, which then forces the caller to do
+          // its own file-read recovery.
           // 500000 chars (~500KB) covers virtually all real-world email
           // payloads while remaining well under the MCP hard ceiling.
           'anthropic/maxResultSizeChars': 500000,
@@ -333,7 +380,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'get_email_metadata',
-        description: 'Get headers/metadata for an email — sender, recipients, subject, date, threading, mailbox membership, keywords (read/flagged/etc.), size, and whether an attachment is present — but NOT the body, preview, or any rendered text. Useful when a workflow needs to classify or route an email without ingesting its content (e.g. customer-mail least-privilege flows where reading bodies is forbidden, or skills that only need to verify post-archive folder placement). The return shape is the standard JMAP Email object restricted to a strict header-only allowlist.',
+        description: 'Get headers/metadata for an email — sender, recipients, subject, date, threading, mailbox membership (mailboxIds and resolved mailboxPaths), keywords (read/flagged/etc.; internal $x-* keywords removed), size, and whether an attachment is present — but NOT the body, preview, or any rendered text. Useful when a workflow needs to classify or route an email without ingesting its content (e.g. customer-mail least-privilege flows where reading bodies are forbidden, or skills that only need to verify post-archive folder placement). The return shape is the standard JMAP Email object restricted to a strict header-only allowlist.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -347,7 +394,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'send_email',
-        description: 'Send an email',
+        description: 'Send an email. An owned, active Masked Email from address without a matching sending identity creates a persistent sending identity before submission.' + signatureNote,
         inputSchema: {
           type: 'object',
           properties: {
@@ -370,7 +417,7 @@ const listToolsHandler = async () => {
             },
             from: {
               type: 'string',
-              description: 'Sender email address (optional, defaults to account primary email)',
+              description: 'Verified identity or owned, active Masked Email address (optional, defaults to account primary email)',
             },
             mailboxId: {
               type: 'string',
@@ -425,7 +472,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'reply_email',
-        description: 'Reply to an existing email with proper threading headers (In-Reply-To, References). Automatically fetches the original email to build the reply chain. By default sends immediately; set send=false to save as a draft instead.',
+        description: 'Reply to an existing email with proper threading headers (In-Reply-To, References). Automatically fetches the original email to build the reply chain. By default sends immediately; set send=false to save as a draft instead. Sending from an owned, active Masked Email may create a persistent sending identity; saving a draft does not.' + signatureNote,
         inputSchema: {
           type: 'object',
           properties: {
@@ -436,7 +483,7 @@ const listToolsHandler = async () => {
             to: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Recipient email addresses (optional, defaults to the original sender)',
+              description: 'Recipient email addresses (optional, defaults to the original Reply-To, then sender)',
             },
             cc: {
               type: 'array',
@@ -450,7 +497,7 @@ const listToolsHandler = async () => {
             },
             from: {
               type: 'string',
-              description: 'Sender email address (optional, defaults to account primary email)',
+              description: 'Verified identity or owned, active Masked Email address (optional, defaults to account primary email)',
             },
             textBody: {
               type: 'string',
@@ -491,7 +538,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'create_draft',
-        description: 'Create an email draft without sending it. Supports threading headers for replies. IMPORTANT: each call creates a new draft — do not call twice for the same message.',
+        description: 'Create an email draft without sending it. Supports threading headers for replies. IMPORTANT: each call creates a new draft — do not call twice for the same message.' + signatureNote,
         inputSchema: {
           type: 'object',
           properties: {
@@ -512,7 +559,7 @@ const listToolsHandler = async () => {
             },
             from: {
               type: 'string',
-              description: 'Sender email address (optional, defaults to account primary email)',
+              description: 'Verified identity or owned, active Masked Email address (optional, defaults to account primary email)',
             },
             mailboxId: {
               type: 'string',
@@ -566,7 +613,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'edit_draft',
-        description: 'Edit an existing draft email by saving a replacement before moving the original to Trash. Only fields you provide will be changed; others are preserved. Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.',
+        description: 'Edit an existing draft email by saving a replacement before moving the original to Trash. Only fields you provide will be changed; existing keywords, attachments, and untouched multi-part bodies are preserved (edits that cannot faithfully rebuild a body are rejected before writing). Concurrent changes can leave both drafts. If cleanup fails, the error includes the saved replacement ID: inspect both drafts instead of automatically repeating the edit.' + signatureNote + editSignatureNote,
         inputSchema: {
           type: 'object',
           properties: {
@@ -591,7 +638,7 @@ const listToolsHandler = async () => {
             },
             from: {
               type: 'string',
-              description: 'Updated sender email address (optional)',
+              description: 'Updated verified identity or owned, active Masked Email address (optional)',
             },
             subject: {
               type: 'string',
@@ -632,7 +679,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'send_draft',
-        description: 'Send an existing draft email. The draft must have recipients (to/cc/bcc) and a from address. After sending, the email is moved to the Sent folder and the draft keyword is removed.',
+        description: 'Send an existing draft email. The draft must have recipients (to/cc/bcc) and a from address. An owned, active Masked Email from address without a matching sending identity creates a persistent sending identity before submission. After sending, the email is moved to the Sent folder and the draft keyword is removed. If that cleanup cannot be confirmed, the tool returns a warning with the message ID — do not resend it.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -647,7 +694,7 @@ const listToolsHandler = async () => {
       {
         name: 'search_emails',
         description:
-          'Full-text search of email body and subject. Does not filter by sender, recipient, or date — use advanced_search for field-specific filtering. Drafts are included by default; set excludeDrafts=true to omit draft messages from results. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+          'Full-text search of email body and subject. Does not filter by sender, recipient, or date — use advanced_search for field-specific filtering. Drafts are included by default; set excludeDrafts=true to omit draft messages from results. Trash and Spam are excluded by default; set includeTrashSpam=true to include them. Results include mailboxIds/mailboxPaths, cleaned previews, and meaningful keywords only. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -668,13 +715,17 @@ const listToolsHandler = async () => {
               type: 'boolean',
               description: 'Omit draft messages from results (default: false, drafts included). Filtered server-side via the $draft keyword.',
             },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include messages in Trash and Spam (default: false; Trash and Spam are excluded)',
+            },
           },
           required: ['query'],
         },
       },
       {
         name: 'search_emails_metadata',
-        description: 'Same as search_emails (free-text search across subject and body) but returns ONLY metadata on each match — id, threadId, subject, from, to, replyTo, receivedAt, hasAttachment, keywords. The query still searches body text on the server side; only the result envelopes come back, never preview or body excerpts. Use when a content match is required (e.g. "find all messages mentioning X") but the matches must not surface body fragments to the caller. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'Same as search_emails (free-text search across subject and body; Trash and Spam excluded by default) but returns ONLY metadata on each match — id, threadId, mailboxIds, mailboxPaths, subject, from, to, replyTo, receivedAt, hasAttachment, keywords (internal $x-* keywords removed). The query still searches body text on the server side; only the result envelopes come back, never preview or body excerpts. Use when a content match is required (e.g. "find all messages mentioning X") but the matches must not surface body fragments to the caller. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -690,6 +741,10 @@ const listToolsHandler = async () => {
             ascending: {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
+            },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include messages in Trash and Spam (default: false; Trash and Spam are excluded)',
             },
           },
           required: ['query'],
@@ -828,7 +883,7 @@ const listToolsHandler = async () => {
             },
             phones: {
               type: 'array',
-              description: 'Phone numbers (replaces ALL existing phones on update)',
+              description: 'Phone numbers (replaces ALL existing phones on update; [] clears)',
               items: {
                 type: 'object',
                 properties: {
@@ -840,7 +895,7 @@ const listToolsHandler = async () => {
             },
             addresses: {
               type: 'array',
-              description: 'Postal addresses as free-form text (replaces ALL existing on update)',
+              description: 'Postal addresses as free-form text (replaces ALL existing on update; [] clears)',
               items: {
                 type: 'object',
                 properties: {
@@ -850,7 +905,7 @@ const listToolsHandler = async () => {
                 required: ['full'],
               },
             },
-            notes: { type: 'string', description: 'Free-form note (replaces the existing note on update)' },
+            notes: { type: 'string', description: 'Free-form note (replaces the existing note on update; empty string clears)' },
             expectState: { type: 'string', description: 'Optional JMAP state precondition (ifInState); update fails with stateMismatch if contacts changed since this state' },
           },
           required: ['contactId'],
@@ -878,7 +933,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'list_calendar_events',
-        description: 'List events from a calendar',
+        description: 'List events from a calendar. Supply both startDate and endDate to expand recurring series into dated occurrences (including exceptions). With either bound missing, results remain series-level. Occurrences share the series id/url; recurrenceId identifies the original occurrence time, not a separate editable event.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -946,6 +1001,15 @@ const listToolsHandler = async () => {
               type: 'string',
               description: 'Event location (optional)',
             },
+            transparency: {
+              type: 'string',
+              enum: ['OPAQUE', 'TRANSPARENT'],
+              description: 'Busy-time transparency (TRANSP, optional). OPAQUE blocks free/busy time, TRANSPARENT does not. Omitted means server default (OPAQUE).',
+            },
+            timeZone: {
+              type: 'string',
+              description: 'IANA time zone for start/end (optional, e.g. Europe/London). start/end must then be local times without Z/offset (e.g. 2026-04-07T09:00:00); the event stays at that wall-clock time across DST. Ignored for date-only events.',
+            },
             participants: {
               type: 'array',
               items: {
@@ -992,6 +1056,15 @@ const listToolsHandler = async () => {
               type: 'string',
               description: 'New event location',
             },
+            transparency: {
+              type: 'string',
+              enum: ['OPAQUE', 'TRANSPARENT'],
+              description: 'New busy-time transparency (TRANSP). OPAQUE blocks free/busy time, TRANSPARENT does not.',
+            },
+            timeZone: {
+              type: 'string',
+              description: 'IANA time zone (e.g. Europe/London) for the start/end given in this call; requires start and/or end as local times without Z/offset. Does not re-tag times you do not pass.',
+            },
             participants: {
               type: 'array',
               items: {
@@ -1006,8 +1079,8 @@ const listToolsHandler = async () => {
             },
             clearFields: {
               type: 'array',
-              items: { type: 'string', enum: ['description', 'location'] },
-              description: 'Property names to delete from the event. Allowed: description, location. Cannot also pass the same field as a value.',
+              items: { type: 'string', enum: ['description', 'location', 'transparency'] },
+              description: 'Property names to delete from the event. Allowed: description, location, transparency. Cannot also pass the same field as a value.',
             },
             confirmRecurring: {
               type: 'boolean',
@@ -1019,13 +1092,17 @@ const listToolsHandler = async () => {
       },
       {
         name: 'delete_calendar_event',
-        description: 'Delete a calendar event by ID',
+        description: 'Delete a calendar event by UID or exact object URL. Ambiguous UIDs that exist in multiple calendars are rejected — pass the exact event URL to choose one. Deleting a recurring event removes the entire series and requires confirmRecurring: true.',
         inputSchema: {
           type: 'object',
           properties: {
             eventId: {
               type: 'string',
-              description: 'ID of the event to delete',
+              description: 'UID of the event, or its exact calendar object URL when the UID is ambiguous',
+            },
+            confirmRecurring: {
+              type: 'boolean',
+              description: 'Required to delete a recurring event; acknowledges that the entire series will be removed',
             },
           },
           required: ['eventId'],
@@ -1041,7 +1118,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'get_recent_emails',
-        description: 'Get the most recent emails across all mailboxes except Trash and Spam (pass mailboxName to scope to one folder, e.g. "inbox"). When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'Get the most recent emails across all mailboxes except Trash and Spam (pass mailboxName to scope to one folder, e.g. "inbox", or includeTrashSpam=true to include Trash/Spam when no mailboxName is given). Results include threadId and mailboxPaths. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope (plus an optional notes field when matching messages were hidden in Trash/Spam); otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1057,6 +1134,10 @@ const listToolsHandler = async () => {
             ascending: {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
+            },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include Trash and Spam when mailboxName is omitted (default: false; Trash and Spam are excluded)',
             },
           },
         },
@@ -1259,7 +1340,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'advanced_search',
-        description: 'Advanced email search with multiple criteria. Mailbox scoping supports a single mailbox (mailboxId), an intersection of multiple mailboxes (requiredMailboxIds — must be a member of ALL listed mailboxes), and exclusion (excludeMailboxIds — member of NONE of the listed mailboxes), alongside the standard sender / recipient / subject / free-text / date / attachment / unread / pinned filters. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'Advanced email search with multiple criteria. Mailbox scoping supports a single mailbox (mailboxId), an intersection of multiple mailboxes (requiredMailboxIds — must be a member of ALL listed mailboxes), and exclusion (excludeMailboxIds — member of NONE of the listed mailboxes), alongside the standard sender / recipient / subject / free-text / date / attachment / unread / pinned filters. Unscoped searches exclude Trash and Spam by default; set includeTrashSpam=true to include them. Results include mailboxIds/mailboxPaths, cleaned previews, and meaningful keywords only. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1303,7 +1384,7 @@ const listToolsHandler = async () => {
             excludeMailboxIds: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Exclude emails that are members of ANY of these mailbox IDs (maps to JMAP inMailboxOtherThan). Useful for queries like "in a parent label but not its archive sub-folder". Combines cleanly with mailboxId / requiredMailboxIds.',
+              description: 'Exclude emails that are members of ANY of these mailbox IDs (a negated JMAP mailbox filter, so an email also present in an excluded mailbox is dropped). Useful for queries like "in a parent label but not its archive sub-folder". Combines cleanly with mailboxId / requiredMailboxIds.',
             },
             after: {
               type: 'string',
@@ -1321,13 +1402,17 @@ const listToolsHandler = async () => {
             ascending: {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
+            },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include Trash and Spam when no mailbox scope is given (default: false; Trash and Spam are excluded)',
             },
           },
         },
       },
       {
         name: 'advanced_search_metadata',
-        description: 'Same filter capabilities as advanced_search (single-mailbox scoping via mailboxId, multi-mailbox intersection via requiredMailboxIds, exclusion via excludeMailboxIds, plus sender / recipient / subject / free text / date / attachment / unread / pinned) but returns ONLY metadata on each match — id, threadId, subject, from, to, cc, replyTo, receivedAt, hasAttachment, keywords. Does NOT return preview or any body-derived content. Use in privacy-sensitive flows where the routing decision is made from headers alone — for example, when classifying customer mail by sender / recipient / subject / thread state without ingesting body content. The free-text query still searches body content on the server side; only the result envelope comes back without body excerpts. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
+        description: 'Same filter capabilities as advanced_search (single-mailbox scoping via mailboxId, multi-mailbox intersection via requiredMailboxIds, exclusion via excludeMailboxIds, plus sender / recipient / subject / free text / date / attachment / unread / pinned; Trash and Spam excluded by default for unscoped searches) but returns ONLY metadata on each match — id, threadId, mailboxIds, mailboxPaths, subject, from, to, cc, replyTo, receivedAt, hasAttachment, keywords (internal $x-* keywords removed). Does NOT return preview or any body-derived content. Use in privacy-sensitive flows where the routing decision is made from headers alone — for example, when classifying customer mail by sender / recipient / subject / thread state without ingesting body content. The free-text query still searches body content on the server side; only the result envelope comes back without body excerpts. When the server reports a total match count, results are wrapped in a {"total", "items"} JSON envelope; otherwise a bare JSON array is returned.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1371,7 +1456,7 @@ const listToolsHandler = async () => {
             excludeMailboxIds: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Exclude emails that are members of ANY of these mailbox IDs (maps to JMAP inMailboxOtherThan). Useful for queries like "in a parent label but not its archive sub-folder". Combines cleanly with mailboxId / requiredMailboxIds.',
+              description: 'Exclude emails that are members of ANY of these mailbox IDs (a negated JMAP mailbox filter, so an email also present in an excluded mailbox is dropped). Useful for queries like "in a parent label but not its archive sub-folder". Combines cleanly with mailboxId / requiredMailboxIds.',
             },
             after: {
               type: 'string',
@@ -1389,6 +1474,10 @@ const listToolsHandler = async () => {
             ascending: {
               type: 'boolean',
               description: 'Sort oldest first instead of newest first (default: false)',
+            },
+            includeTrashSpam: {
+              type: 'boolean',
+              description: 'Include Trash and Spam when no mailbox scope is given (default: false; Trash and Spam are excluded)',
             },
           },
         },
@@ -1420,6 +1509,10 @@ const listToolsHandler = async () => {
             threadId: {
               type: 'string',
               description: 'ID of the thread/conversation (an email ID is also accepted and will be resolved to its parent thread)',
+            },
+            includeDrafts: {
+              type: 'boolean',
+              description: 'Include draft messages in the thread (default: false, drafts excluded).',
             },
           },
           required: ['threadId'],
@@ -1562,7 +1655,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'check_function_availability',
-        description: 'Check which MCP functions are available based on account permissions. Calendar tools run over CalDAV, so calendar is reported available when CalDAV credentials are configured, regardless of the JMAP calendar capability.',
+        description: 'Check which MCP functions are available based on account permissions (includes the server version). Calendar tools run over CalDAV, so calendar is reported available when CalDAV credentials are configured, regardless of the JMAP calendar capability.',
         inputSchema: {
           type: 'object',
           properties: {},
@@ -1570,7 +1663,7 @@ const listToolsHandler = async () => {
       },
       {
         name: 'test_bulk_operations',
-        description: 'Test bulk operations by finding recent emails and performing safe operations (mark read/unread)',
+        description: 'Opt-in developer/testing tool (hidden unless FASTMAIL_ENABLE_TEST_TOOLS=1). Tests bulk operations by finding recent emails and performing safe operations (mark read/unread).',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1587,14 +1680,36 @@ const listToolsHandler = async () => {
           },
         },
       },
-    ]),
-  };
-};
+  ];
+  const visibleTools = testToolsEnabled() ? tools : tools.filter((tool) => tool.name !== 'test_bulk_operations');
+  return visibleTools.map((tool) => applyToolPolicy(tool as any, confirmRequired));
+}
+
+const listToolsHandler = async () => ({
+  tools: await mergeForkTools(buildToolDefinitions()),
+});
 
 const callToolHandler = async (request: CallToolRequest) => {
   const { name, arguments: args } = request.params;
 
   try {
+    const toolDef = (await mergeForkTools(buildToolDefinitions())).find((tool) => tool.name === name);
+    if (!toolDef) {
+      throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+    }
+    if (args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) {
+      throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Arguments for tool '${name}' must be an object.`);
+    }
+    const allowedParams = new Set(Object.keys(toolDef.inputSchema?.properties ?? {}));
+    for (const key of name.startsWith(OFFICIAL_PREFIX) ? [] : Object.keys((args ?? {}) as Record<string, unknown>)) {
+      if (!allowedParams.has(key)) {
+        throw new ProtocolError(
+          ProtocolErrorCode.InvalidParams,
+          `Unknown parameter '${key}' for tool '${name}'. Allowed parameters: ${[...allowedParams].join(', ') || '(none)'}.`,
+        );
+      }
+      if ((toolDef.inputSchema!.properties as any)[key].type === 'boolean') coerceStrictBool((args as any)[key], key);
+    }
 
     const client = initializeClient();
     guardReadOnly(name);
@@ -1612,11 +1727,23 @@ const callToolHandler = async (request: CallToolRequest) => {
           options.parentId = parentId ?? null;
         }
         const mailboxes = await client.getMailboxes(options);
+        const returnedIds = new Set(mailboxes.map((mb: any) => mb.id));
+        const needLayout = mailboxes.length > 0 && mailboxes.some((mb: any) =>
+          !('name' in mb) || !('parentId' in mb) || (mb.parentId != null && !returnedIds.has(mb.parentId)),
+        );
+        const pathById = buildMailboxPathMap(needLayout ? await client.getMailboxes({ properties: ['id', 'name', 'parentId'] }) : mailboxes);
+        const explicitProperties = Array.isArray(properties) && properties.length > 0;
+        const withPaths = mailboxes.map((mb: any) => {
+          const withPath = { ...mb, path: pathById.get(mb.id) ?? mb.name };
+          if (explicitProperties) return withPath;
+          const { myRights: _myRights, ...slim } = withPath;
+          return slim;
+        });
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(mailboxes, null, 2),
+              text: JSON.stringify(withPaths, null, 2),
             },
           ],
         };
@@ -1625,7 +1752,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_mailbox_by_name': {
         const { path } = (args ?? {}) as any;
         if (!path || typeof path !== 'string') {
-          throw new McpError(ErrorCode.InvalidParams, 'path is required and must be a non-empty string');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'path is required and must be a non-empty string');
         }
         const mailbox = await client.getMailboxByName(path);
         return {
@@ -1641,10 +1768,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'create_mailbox': {
         const { name: mailboxName, parentId } = (args ?? {}) as any;
         if (!mailboxName || typeof mailboxName !== 'string') {
-          throw new McpError(ErrorCode.InvalidParams, 'name is required and must be a non-empty string');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'name is required and must be a non-empty string');
         }
         if (mailboxName.includes('/')) {
-          throw new McpError(ErrorCode.InvalidParams, 'name must not contain "/" — pass a leaf name and use parentId to nest');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'name must not contain "/" — pass a leaf name and use parentId to nest');
         }
         const newId = await client.createMailbox(mailboxName, parentId ?? null);
         return {
@@ -1658,9 +1785,14 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'list_emails': {
-        const { mailboxId, limit, ascending } = args as any;
+        const { mailboxId, limit, ascending, includeTrashSpam } = args as any;
         const validLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
-        const result = await client.getEmails(mailboxId, validLimit, !!ascending);
+        const result = await client.getEmails(
+          mailboxId,
+          validLimit,
+          coerceStrictBool(ascending, 'ascending') ?? false,
+          coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
+        );
         return {
           content: [
             {
@@ -1672,9 +1804,14 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'list_emails_metadata': {
-        const { mailboxId, limit, ascending } = (args ?? {}) as any;
+        const { mailboxId, limit, ascending, includeTrashSpam } = (args ?? {}) as any;
         const validLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
-        const result = await client.getEmailsMetadata(mailboxId, validLimit, !!ascending);
+        const result = await client.getEmailsMetadata(
+          mailboxId,
+          validLimit,
+          coerceStrictBool(ascending, 'ascending') ?? false,
+          coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
+        );
         return {
           content: [
             {
@@ -1686,11 +1823,13 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'get_email': {
-        const { emailId } = args as any;
+        const { emailId, includeHtml } = args as any;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
-        const email = await client.getEmailById(emailId);
+        const email = await client.getEmailById(emailId, {
+          includeHtml: coerceStrictBool(includeHtml, 'includeHtml') ?? false,
+        });
         return {
           content: [
             {
@@ -1704,7 +1843,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_email_metadata': {
         const { emailId } = (args ?? {}) as any;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         const email = await client.getEmailMetadata(emailId);
         return {
@@ -1720,14 +1859,15 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'send_email': {
         const { from, mailboxId, subject, textBody, htmlBody, inReplyTo, references } = args as any;
         const { to: toArray, cc, bcc, replyTo } = coerceRecipients(args as any);
+        requireConfirmation((args as any).confirm, 'send this email');
         if (!toArray || toArray.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'to field is required and must be a non-empty array');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'to field is required and must be a non-empty array');
         }
         if (!subject) {
-          throw new McpError(ErrorCode.InvalidParams, 'subject is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'subject is required');
         }
         if (!textBody && !htmlBody) {
-          throw new McpError(ErrorCode.InvalidParams, 'Either textBody or htmlBody is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Either textBody or htmlBody is required');
         }
 
         const submissionId = await client.sendEmail({
@@ -1761,12 +1901,13 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'reply_email': {
         const { originalEmailId, from, textBody, htmlBody, send } = args as any;
         const { to: toArray, cc, bcc, replyTo } = coerceRecipients(args as any);
-        const shouldSend = coerceBool(send) ?? true;
+        const shouldSend = shouldSendReply(send);
+        if (shouldSend) requireConfirmation((args as any).confirm, 'send this reply');
         if (!originalEmailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'originalEmailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'originalEmailId is required');
         }
         if (shouldSend && !textBody && !htmlBody) {
-          throw new McpError(ErrorCode.InvalidParams, 'Either textBody or htmlBody is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Either textBody or htmlBody is required');
         }
 
         // Fetch the original email to get threading headers
@@ -1775,7 +1916,7 @@ const callToolHandler = async (request: CallToolRequest) => {
         // Build threading headers
         const originalMessageId = originalEmail.messageId?.[0];
         if (!originalMessageId) {
-          throw new McpError(ErrorCode.InternalError, 'Original email does not have a Message-ID; cannot thread reply');
+          throw new ProtocolError(ProtocolErrorCode.InternalError, 'Original email does not have a Message-ID; cannot thread reply');
         }
 
         const inReplyToHeader = [originalMessageId];
@@ -1790,13 +1931,12 @@ const callToolHandler = async (request: CallToolRequest) => {
           replySubject = `Re: ${replySubject}`;
         }
 
-        // Default recipients to the original sender
-        const replyRecipients = (toArray && toArray.length > 0)
-          ? toArray
-          : (Array.isArray(originalEmail.from) ? originalEmail.from.map((addr: any) => addr.email).filter(Boolean) : []);
+        // Explicit `to` wins; otherwise reply where the sender asked replies to go
+        // (Reply-To), falling back to From only when Reply-To is absent.
+        const replyRecipients = resolveReplyRecipients(toArray, originalEmail);
 
         if (replyRecipients.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'Could not determine reply recipient. Please provide "to" explicitly.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Could not determine reply recipient. Please provide "to" explicitly.');
         }
 
         const replyParams = {
@@ -1839,11 +1979,11 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'create_draft': {
-        const { from, mailboxId, subject, textBody, htmlBody, inReplyTo, references } = args as any;
+        const { from, mailboxId, subject, textBody, htmlBody, inReplyTo, references, attachments } = args as any;
         const { to, cc, bcc, replyTo } = coerceRecipients(args as any);
 
-        if (!to?.length && !subject && !textBody && !htmlBody) {
-          throw new McpError(ErrorCode.InvalidParams, 'At least one of to, subject, textBody, or htmlBody must be provided');
+        if (!to?.length && !subject && !textBody && !htmlBody && !attachments?.length) {
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'At least one of to, subject, textBody, htmlBody, or attachments must be provided');
         }
 
         const emailId = await client.createDraft({
@@ -1858,7 +1998,7 @@ const callToolHandler = async (request: CallToolRequest) => {
           inReplyTo: coerceStringArray(inReplyTo),
           references: coerceStringArray(references),
           replyTo,
-          attachments: (args as any).attachments,
+          attachments,
           downloadDir: getDownloadDir(),
         });
 
@@ -1883,7 +2023,7 @@ const callToolHandler = async (request: CallToolRequest) => {
         const { emailId, from, subject, textBody, htmlBody } = args as any;
         const { to, cc, bcc, replyTo } = coerceRecipients(args as any);
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
 
         const newEmailId = await client.updateDraft(emailId, {
@@ -1911,8 +2051,9 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'send_draft': {
         const { emailId } = args as any;
+        requireConfirmation((args as any).confirm, 'send this draft');
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
 
         const submissionId = await client.sendDraft(emailId);
@@ -1928,12 +2069,18 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'search_emails': {
-        const { query, limit, ascending, excludeDrafts } = args as any;
+        const { query, limit, ascending, excludeDrafts, includeTrashSpam } = args as any;
         if (!query) {
-          throw new McpError(ErrorCode.InvalidParams, 'query is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'query is required');
         }
         const validLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
-        const result = await client.searchEmails(query, validLimit, !!ascending, coerceBool(excludeDrafts) ?? false);
+        const result = await client.searchEmails(
+          query,
+          validLimit,
+          coerceStrictBool(ascending, 'ascending') ?? false,
+          coerceStrictBool(excludeDrafts, 'excludeDrafts') ?? false,
+          coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
+        );
         return {
           content: [
             {
@@ -1945,12 +2092,17 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'search_emails_metadata': {
-        const { query, limit, ascending } = (args ?? {}) as any;
+        const { query, limit, ascending, includeTrashSpam } = (args ?? {}) as any;
         if (!query) {
-          throw new McpError(ErrorCode.InvalidParams, 'query is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'query is required');
         }
         const validLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
-        const result = await client.searchEmailsMetadata(query, validLimit, !!ascending);
+        const result = await client.searchEmailsMetadata(
+          query,
+          validLimit,
+          coerceStrictBool(ascending, 'ascending') ?? false,
+          coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
+        );
         return {
           content: [
             {
@@ -1978,7 +2130,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_contact': {
         const { contactId } = args as any;
         if (!contactId) {
-          throw new McpError(ErrorCode.InvalidParams, 'contactId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'contactId is required');
         }
         const contactsClient = initializeContactsCalendarClient();
         const contact = await contactsClient.getContactById(contactId);
@@ -1995,7 +2147,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'search_contacts': {
         const { query, limit } = args as any;
         if (!query) {
-          throw new McpError(ErrorCode.InvalidParams, 'query is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'query is required');
         }
         const contactsClient = initializeContactsCalendarClient();
         const result = await contactsClient.searchContacts(query, clampLimit(limit, 20, 100));
@@ -2033,7 +2185,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'update_contact': {
         const { contactId, name, emails, phones, addresses, notes, expectState } = args as any;
         if (!contactId) {
-          throw new McpError(ErrorCode.InvalidParams, 'contactId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'contactId is required');
         }
         const contactsClient = initializeContactsCalendarClient();
         await contactsClient.updateContact(contactId, { name, emails, phones, addresses, notes, expectState });
@@ -2049,8 +2201,9 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'delete_contact': {
         const { contactId, expectState } = args as any;
+        requireConfirmation((args as any).confirm, 'delete this contact');
         if (!contactId) {
-          throw new McpError(ErrorCode.InvalidParams, 'contactId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'contactId is required');
         }
         const contactsClient = initializeContactsCalendarClient();
         await contactsClient.deleteContact(contactId, expectState);
@@ -2067,7 +2220,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'list_calendars': {
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
         const calendars = await davClient.getCalendars();
         return { content: [{ type: 'text', text: JSON.stringify(calendars, null, 2) }] };
@@ -2081,7 +2234,7 @@ const callToolHandler = async (request: CallToolRequest) => {
         // do a parity pass with CalDAV implementation, and test against live Fastmail.
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
         const events = await davClient.getCalendarEvents(calendarId, clampLimit(limit, 50, 500), startDate, endDate);
         return { content: [{ type: 'text', text: JSON.stringify(events, null, 2) }] };
@@ -2090,65 +2243,66 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_calendar_event': {
         const { eventId } = args as any;
         if (!eventId) {
-          throw new McpError(ErrorCode.InvalidParams, 'eventId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'eventId is required');
         }
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
         const event = await davClient.getCalendarEventById(eventId);
         return { content: [{ type: 'text', text: JSON.stringify(event, null, 2) }] };
       }
 
       case 'create_calendar_event': {
-        const { calendarId, title, description, start, end, location, participants } = args as any;
+        const { calendarId, title, description, start, end, location, transparency, timeZone, participants } = args as any;
         if (!calendarId || !title || !start || !end) {
-          throw new McpError(ErrorCode.InvalidParams, 'calendarId, title, start, and end are required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'calendarId, title, start, and end are required');
         }
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
         const eventId = await davClient.createCalendarEvent({
-          calendarId, title, description, start, end, location, participants,
+          calendarId, title, description, start, end, location, transparency, timeZone, participants,
         });
         return { content: [{ type: 'text', text: `Calendar event created. Event ID: ${eventId}` }] };
       }
 
       case 'update_calendar_event': {
-        const { eventId, title, description, start, end, location, participants, clearFields, confirmRecurring } = args as any;
+        const { eventId, title, description, start, end, location, transparency, timeZone, participants, clearFields, confirmRecurring } = args as any;
         if (!eventId) {
-          throw new McpError(ErrorCode.InvalidParams, 'eventId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'eventId is required');
         }
         const hasClearFields = Array.isArray(clearFields) && clearFields.length > 0;
-        if (title === undefined && description === undefined && start === undefined && end === undefined && location === undefined && participants === undefined && !hasClearFields) {
-          throw new McpError(ErrorCode.InvalidParams, 'At least one field to update must be provided (title, description, start, end, location, participants, or clearFields)');
+        if (title === undefined && description === undefined && start === undefined && end === undefined && location === undefined && transparency === undefined && participants === undefined && !hasClearFields) {
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'At least one field to update must be provided (title, description, start, end, location, transparency, participants, or clearFields)');
         }
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
         // Coerce confirmRecurring — a lenient client sending the string "false"
         // would otherwise read as truthy and authorize destructive pruning of
         // recurrence exceptions the caller explicitly declined to remove.
         const fields = {
-          title, description, start, end, location, participants, clearFields,
-          confirmRecurring: coerceBool(confirmRecurring) ?? false,
+          title, description, start, end, location, transparency, timeZone, participants, clearFields,
+          confirmRecurring: coerceStrictBool(confirmRecurring, 'confirmRecurring') ?? false,
         };
         await davClient.updateCalendarEvent(eventId, fields);
         return { content: [{ type: 'text', text: `Calendar event updated. Event ID: ${eventId}` }] };
       }
 
       case 'delete_calendar_event': {
-        const { eventId } = args as any;
+        const { eventId, confirmRecurring } = args as any;
+        requireConfirmation((args as any).confirm, 'delete this calendar event');
         if (!eventId) {
-          throw new McpError(ErrorCode.InvalidParams, 'eventId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'eventId is required');
         }
         const davClient = initializeCalDAVClient();
         if (!davClient) {
-          throw new McpError(ErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'CalDAV not configured. Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD.');
         }
-        await davClient.deleteCalendarEvent(eventId);
+        await davClient.deleteCalendarEvent(eventId, coerceStrictBool(confirmRecurring, 'confirmRecurring') ?? false);
         return { content: [{ type: 'text', text: `Calendar event deleted. Event ID: ${eventId}` }] };
       }
 
@@ -2167,9 +2321,14 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'get_recent_emails': {
-        const { limit, mailboxName = null, ascending } = args as any;
+        const { limit, mailboxName = null, ascending, includeTrashSpam } = args as any;
         const client = initializeClient();
-        const result = await client.getRecentEmails(clampLimit(limit, 10, 50), mailboxName, coerceBool(ascending) ?? false);
+        const result = await client.getRecentEmails(
+          clampLimit(limit, 10, 50),
+          mailboxName,
+          coerceStrictBool(ascending, 'ascending') ?? false,
+          coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
+        );
         return {
           content: [
             {
@@ -2183,9 +2342,9 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'mark_email_read': {
         const { emailId } = args as any;
         // Coerce so a stringified "false" from a lenient client doesn't read as truthy.
-        const read = coerceBool((args as any).read) ?? true;
+        const read = coerceStrictBool((args as any).read, 'read') ?? true;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         const client = initializeClient();
         await client.markEmailRead(emailId, read);
@@ -2201,9 +2360,9 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'pin_email': {
         const { emailId } = args as any;
-        const pinned = coerceBool((args as any).pinned) ?? true;
+        const pinned = coerceStrictBool((args as any).pinned, 'pinned') ?? true;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         const client = initializeClient();
         await client.pinEmail(emailId, pinned);
@@ -2219,8 +2378,9 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'delete_email': {
         const { emailId } = args as any;
+        requireConfirmation((args as any).confirm, 'delete this email');
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         const client = initializeClient();
         await client.deleteEmail(emailId);
@@ -2237,7 +2397,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'move_email': {
         const { emailId, targetMailboxId } = args as any;
         if (!emailId || !targetMailboxId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId and targetMailboxId are required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId and targetMailboxId are required');
         }
         const client = initializeClient();
         await client.moveEmail(emailId, targetMailboxId);
@@ -2254,7 +2414,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'archive_email': {
         const { emailId, targetMailboxId } = (args ?? {}) as any;
         if (!emailId || !targetMailboxId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId and targetMailboxId are required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId and targetMailboxId are required');
         }
         const client = initializeClient();
         await client.archiveEmail(emailId, targetMailboxId);
@@ -2271,10 +2431,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'add_labels': {
         const { emailId, mailboxIds } = args as any;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         if (!mailboxIds || !Array.isArray(mailboxIds) || mailboxIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.addLabels(emailId, mailboxIds);
@@ -2291,10 +2451,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'remove_labels': {
         const { emailId, mailboxIds } = args as any;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         if (!mailboxIds || !Array.isArray(mailboxIds) || mailboxIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.removeLabels(emailId, mailboxIds);
@@ -2311,7 +2471,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_email_attachments': {
         const { emailId } = args as any;
         if (!emailId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId is required');
         }
         const client = initializeClient();
         const attachments = await client.getEmailAttachments(emailId);
@@ -2327,12 +2487,15 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'download_attachment': {
         const { emailId, attachmentId, savePath } = args as any;
-        const asBase64 = coerceBool((args as any).base64) === true;
+        const asBase64 = coerceStrictBool((args as any).base64, 'base64') === true;
         if (!emailId || !attachmentId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId and attachmentId are required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId and attachmentId are required');
+        }
+        if (savePath && savePathExists(savePath)) {
+          requireConfirmation((args as any).confirm, 'overwrite an existing local file');
         }
         if (asBase64 && savePath) {
-          throw new McpError(ErrorCode.InvalidParams, 'Use either savePath or base64, not both');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Use either savePath or base64, not both');
         }
         const client = initializeClient();
         try {
@@ -2372,11 +2535,11 @@ const callToolHandler = async (request: CallToolRequest) => {
           // Redact defensively — the message echoes a caller-influenced path, and a future
           // upstream error merely containing "Save path" would otherwise pass through raw.
           if (error instanceof Error && (error.message.includes('Save path') || error.message.includes('null bytes'))) {
-            throw new McpError(ErrorCode.InvalidParams, redactBearerTokens(error.message));
+            throw new ProtocolError(ProtocolErrorCode.InvalidParams, redactBearerTokens(error.message));
           }
           // Sanitize other errors to avoid leaking attachment metadata
-          throw new McpError(
-            ErrorCode.InternalError,
+          throw new ProtocolError(
+            ProtocolErrorCode.InternalError,
             'Attachment download failed. Verify emailId and attachmentId and try again.'
           );
         }
@@ -2385,21 +2548,25 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'save_attachment_to_webdav': {
         const { emailId, attachmentId, remotePath, overwrite, createParents } = args as any;
         if (!emailId || !attachmentId) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailId and attachmentId are required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailId and attachmentId are required');
         }
         if (!remotePath) {
-          throw new McpError(ErrorCode.InvalidParams, 'remotePath is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'remotePath is required');
+        }
+        const overwriteFlag = coerceStrictBool(overwrite, 'overwrite') ?? false;
+        if (overwriteFlag) {
+          requireConfirmation((args as any).confirm, 'overwrite the remote WebDAV file');
         }
         const dav = initializeWebDAVClient();
         if (!dav) {
-          throw new McpError(ErrorCode.InvalidRequest, 'WebDAV storage not configured. Set FASTMAIL_WEBDAV_URL, FASTMAIL_WEBDAV_USERNAME, and FASTMAIL_WEBDAV_PASSWORD (for Fastmail Files use https://myfiles.fastmail.com/ with a Files-scoped app password).');
+          throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'WebDAV storage not configured. Set FASTMAIL_WEBDAV_URL, FASTMAIL_WEBDAV_USERNAME, and FASTMAIL_WEBDAV_PASSWORD (for Fastmail Files use https://myfiles.fastmail.com/ with a Files-scoped app password).');
         }
         const client = initializeClient();
         const { buffer, type, name } = await client.fetchAttachmentBuffer(emailId, attachmentId);
         const result = await dav.uploadBuffer(buffer, remotePath, {
           contentType: type,
-          overwrite: coerceBool(overwrite) ?? false,
-          createParents: coerceBool(createParents) ?? true,
+          overwrite: overwriteFlag,
+          createParents: coerceStrictBool(createParents, 'createParents') ?? true,
         });
         return {
           content: [
@@ -2412,11 +2579,20 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'advanced_search': {
-        const { query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit, ascending } = args as any;
+        const { query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit, ascending, includeTrashSpam } = args as any;
         const client = initializeClient();
         const validLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
         const result = await client.advancedSearch({
-          query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit: validLimit, ascending
+          query, from, to, subject,
+          hasAttachment: coerceStrictBool(hasAttachment, 'hasAttachment'),
+          isUnread: coerceStrictBool(isUnread, 'isUnread'),
+          isPinned: coerceStrictBool(isPinned, 'isPinned'),
+          mailboxId,
+          requiredMailboxIds: coerceStringArray(requiredMailboxIds),
+          excludeMailboxIds: coerceStringArray(excludeMailboxIds),
+          after, before, limit: validLimit,
+          ascending: coerceStrictBool(ascending, 'ascending') ?? false,
+          includeTrashSpam: coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
         });
         return {
           content: [
@@ -2429,11 +2605,20 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'advanced_search_metadata': {
-        const { query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit, ascending } = (args ?? {}) as any;
+        const { query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit, ascending, includeTrashSpam } = (args ?? {}) as any;
         const client = initializeClient();
         const validLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
         const result = await client.advancedSearchMetadata({
-          query, from, to, subject, hasAttachment, isUnread, isPinned, mailboxId, requiredMailboxIds, excludeMailboxIds, after, before, limit: validLimit, ascending
+          query, from, to, subject,
+          hasAttachment: coerceStrictBool(hasAttachment, 'hasAttachment'),
+          isUnread: coerceStrictBool(isUnread, 'isUnread'),
+          isPinned: coerceStrictBool(isPinned, 'isPinned'),
+          mailboxId,
+          requiredMailboxIds: coerceStringArray(requiredMailboxIds),
+          excludeMailboxIds: coerceStringArray(excludeMailboxIds),
+          after, before, limit: validLimit,
+          ascending: coerceStrictBool(ascending, 'ascending') ?? false,
+          includeTrashSpam: coerceStrictBool(includeTrashSpam, 'includeTrashSpam') ?? false,
         });
         return {
           content: [
@@ -2448,11 +2633,11 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'get_thread': {
         const { threadId, includeDrafts } = args as any;
         if (!threadId) {
-          throw new McpError(ErrorCode.InvalidParams, 'threadId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'threadId is required');
         }
         const client = initializeClient();
         try {
-          const thread = await client.getThread(threadId, coerceBool(includeDrafts) ?? false);
+          const thread = await client.getThread(threadId, coerceStrictBool(includeDrafts, 'includeDrafts') ?? false);
           return {
             content: [
               {
@@ -2463,18 +2648,18 @@ const callToolHandler = async (request: CallToolRequest) => {
           };
         } catch (error) {
           // Provide helpful error information
-          throw new McpError(ErrorCode.InternalError, `Thread access failed: ${redactBearerTokens(error instanceof Error ? error.message : String(error))}`);
+          throw new ProtocolError(ProtocolErrorCode.InternalError, `Thread access failed: ${redactBearerTokens(error instanceof Error ? error.message : String(error))}`);
         }
       }
 
       case 'get_thread_metadata': {
-        const { threadId } = (args ?? {}) as any;
+        const { threadId, includeDrafts } = (args ?? {}) as any;
         if (!threadId) {
-          throw new McpError(ErrorCode.InvalidParams, 'threadId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'threadId is required');
         }
         const client = initializeClient();
         try {
-          const thread = await client.getThreadMetadata(threadId);
+          const thread = await client.getThreadMetadata(threadId, coerceStrictBool(includeDrafts, 'includeDrafts') ?? false);
           return {
             content: [
               {
@@ -2484,7 +2669,7 @@ const callToolHandler = async (request: CallToolRequest) => {
             ],
           };
         } catch (error) {
-          throw new McpError(ErrorCode.InternalError, `Thread access failed: ${redactBearerTokens(error instanceof Error ? error.message : String(error))}`);
+          throw new ProtocolError(ProtocolErrorCode.InternalError, `Thread access failed: ${redactBearerTokens(error instanceof Error ? error.message : String(error))}`);
         }
       }
 
@@ -2516,9 +2701,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'bulk_mark_read': {
-        const { emailIds, read = true } = args as any;
+        const { emailIds } = args as any;
+        const read = coerceStrictBool((args as any).read, 'read') ?? true;
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.bulkMarkRead(emailIds, read);
@@ -2533,9 +2719,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'bulk_pin': {
-        const { emailIds, pinned = true } = args as any;
+        const { emailIds } = args as any;
+        const pinned = coerceStrictBool((args as any).pinned, 'pinned') ?? true;
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.bulkPinEmails(emailIds, pinned);
@@ -2552,10 +2739,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'bulk_move': {
         const { emailIds, targetMailboxId } = args as any;
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         if (!targetMailboxId) {
-          throw new McpError(ErrorCode.InvalidParams, 'targetMailboxId is required');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'targetMailboxId is required');
         }
         const client = initializeClient();
         await client.bulkMove(emailIds, targetMailboxId);
@@ -2571,8 +2758,9 @@ const callToolHandler = async (request: CallToolRequest) => {
 
       case 'bulk_delete': {
         const { emailIds } = args as any;
+        requireConfirmation((args as any).confirm, 'delete these emails');
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.bulkDelete(emailIds);
@@ -2589,10 +2777,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'bulk_add_labels': {
         const { emailIds, mailboxIds } = args as any;
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         if (!mailboxIds || !Array.isArray(mailboxIds) || mailboxIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.bulkAddLabels(emailIds, mailboxIds);
@@ -2609,10 +2797,10 @@ const callToolHandler = async (request: CallToolRequest) => {
       case 'bulk_remove_labels': {
         const { emailIds, mailboxIds } = args as any;
         if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'emailIds array is required and must not be empty');
         }
         if (!mailboxIds || !Array.isArray(mailboxIds) || mailboxIds.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'mailboxIds array is required and must not be empty');
         }
         const client = initializeClient();
         await client.bulkRemoveLabels(emailIds, mailboxIds);
@@ -2630,21 +2818,25 @@ const callToolHandler = async (request: CallToolRequest) => {
         const client = initializeClient();
         const session = await client.getSession();
 
+        // Calendar tools run on CalDAV, not JMAP; the JMAP calendar capability
+        // alone does not make any handler available.
         const calendarAvailable = initializeCalDAVClient() !== null;
         const calendarNote = calendarAvailable
           ? 'Calendar is available via CalDAV'
           : 'Calendar access not available - set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD (an app password). API tokens have no calendar scope.';
 
         const availability = {
+          version: SERVER_VERSION,
           email: {
             available: true,
             functions: [
-              'list_mailboxes', 'get_mailbox_by_name', 'create_mailbox', 'list_emails', 'list_emails_metadata', 'get_email', 'get_email_metadata', 'send_email',
+              'list_mailboxes', 'get_mailbox_by_name', 'create_mailbox', 'list_emails', 'list_emails_metadata', 'get_email', 'get_email_metadata', 'send_email', 'reply_email',
               'create_draft', 'edit_draft', 'send_draft', 'search_emails', 'search_emails_metadata',
               'get_recent_emails', 'mark_email_read', 'pin_email', 'delete_email', 'move_email', 'archive_email',
               'get_email_attachments', 'download_attachment', 'advanced_search', 'advanced_search_metadata', 'get_thread', 'get_thread_metadata',
               'get_mailbox_stats', 'get_account_summary', 'bulk_mark_read', 'bulk_pin', 'bulk_move', 'bulk_delete',
-              'add_labels', 'remove_labels', 'bulk_add_labels', 'bulk_remove_labels'
+              'add_labels', 'remove_labels', 'bulk_add_labels', 'bulk_remove_labels',
+              ...(testToolsEnabled() ? ['test_bulk_operations'] : []),
             ]
           },
           identity: {
@@ -2673,9 +2865,10 @@ const callToolHandler = async (request: CallToolRequest) => {
             note: calendarNote,
             enablementGuide: calendarAvailable ? null : {
               steps: [
-                'Set FASTMAIL_CALDAV_USERNAME and FASTMAIL_CALDAV_PASSWORD (app password) — calendar tools run over CalDAV'
+                '1. Create a Fastmail app password with calendar access (Settings → Privacy & Security → App passwords)',
+                '2. Set FASTMAIL_CALDAV_USERNAME (your account email) and FASTMAIL_CALDAV_PASSWORD (the app password) — calendar tools run over CalDAV'
               ],
-              documentation: 'https://www.fastmail.com/help/technical/jmap-api.html'
+              documentation: 'https://www.fastmail.com/help/calendar/caldav.html'
             }
           },
           files: (() => {
@@ -2701,7 +2894,12 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       case 'test_bulk_operations': {
-        const { dryRun = true, limit = 3 } = args as any;
+        if (!testToolsEnabled()) {
+          throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        }
+        const { limit = 3 } = args as any;
+        const dryRun = coerceStrictBool((args as any).dryRun, 'dryRun') ?? true;
+        if (!dryRun) requireConfirmation((args as any).confirm, 'execute bulk operations');
         const client = initializeClient();
         
         // Get some recent emails to test with
@@ -2795,7 +2993,7 @@ const callToolHandler = async (request: CallToolRequest) => {
       }
 
       default:
-        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
   } catch (error) {
     // Single redacting exit: isError result, or -32602 for an unknown tool.
@@ -2803,13 +3001,15 @@ const callToolHandler = async (request: CallToolRequest) => {
   }
 };
 
-// Serves both the 2026-07-28 stateless protocol and 2025-era clients.
-// The SDK's default 10 MiB read buffer drops any larger request without an
-// answer; an attachment sent as base64 content (up to Fastmail's 50 MB per
-// email) needs room for 4/3 of its size plus JSON.
-serveStdio(buildServer, {
-  transport: new StdioServerTransport(undefined, undefined, { maxBufferSize: STDIO_MAX_BUFFER_BYTES }),
-  // Avoid logging raw error objects to prevent accidental PII leakage
-  onerror: () => console.error('Fastmail MCP server: transport error'),
-});
-console.error('Fastmail MCP server running on stdio');
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  // Serves both the 2026-07-28 stateless protocol and 2025-era clients.
+  // The SDK's default 10 MiB read buffer drops any larger request without an
+  // answer; an attachment sent as base64 content (up to Fastmail's 50 MB per
+  // email) needs room for 4/3 of its size plus JSON.
+  serveStdio(buildServer, {
+    transport: new StdioServerTransport(undefined, undefined, { maxBufferSize: STDIO_MAX_BUFFER_BYTES }),
+    // Avoid logging raw error objects to prevent accidental PII leakage
+    onerror: () => console.error('Fastmail MCP server: transport error'),
+  });
+  console.error('Fastmail MCP server running on stdio');
+}

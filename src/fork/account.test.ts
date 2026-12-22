@@ -286,10 +286,11 @@ describe('account safety refusals and errors', () => {
     ['get_quota', {}, ['quota']], ['list_masked_emails', {}, [MASKED]], ['create_masked_email', {}, [MASKED]],
     ['update_masked_email', { id: 'm1', state: 'disabled' }, [MASKED]], ['list_aliases_with_usage', {}, ['submission', 'mail']],
   ] as [string, Record<string, any>, string[]][]) {
-    for (const capability of requiredCaps) it(`${name} refuses missing ${capability} with a scope hint`, async () => {
+    for (const capability of requiredCaps) it(`${name} refuses missing ${capability}, naming a scope only when a token can have it`, async () => {
       const f = fixture();
       delete f.session.capabilities[cap(capability)];
-      await assert.rejects(() => run(name, args, f), (err: any) => err instanceof RefusedError && err.message.includes(cap(capability)) && /scope/i.test(err.message));
+      await assert.rejects(() => run(name, args, f), (err: any) => err instanceof RefusedError && err.message.includes(cap(capability))
+        && ((err.detail as any).likelyMissingScope === cap(capability)) === ['submission', 'mail', MASKED].includes(capability));
       f.done();
     });
   }

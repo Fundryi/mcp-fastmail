@@ -1,6 +1,6 @@
 // Read-only email tools. list_emails, advanced_search and get_thread override
 // upstream (every upstream arg keeps working); the rest are new.
-import { buildEmailQueryFilter, EmailQueryFilters, JmapClient } from '../jmap-client.js';
+import { buildEmailQueryFilter, EmailQueryFilters, JmapClient, notInAnyMailbox } from '../jmap-client.js';
 import { ForkTool, RefusedError, jmap, jmapBatch, requireString } from './core.js';
 
 const MAIL = ['mail'];
@@ -46,6 +46,20 @@ export async function queryEmails(client: JmapClient, o: QueryOpts): Promise<{ t
     }, 'g'],
   ]);
   return { total: q.total ?? g.list?.length ?? 0, position: q.position ?? 0, items: g.list ?? [] };
+}
+
+export const TRASH_SPAM_NOTE = 'Trash and Spam are left out unless a mailbox is named or includeTrashSpam is true; when nothing else matches, notes says how many matches sit there.';
+export const includeTrashSpamProp = { type: 'boolean', description: 'Also return mail in Trash and Spam (default false). Naming a mailbox searches it either way.' };
+
+/** queryEmails without Trash and Spam, unless the caller named a mailbox or asked for them. */
+export async function queryOutsideTrashSpam(client: JmapClient, o: QueryOpts & { includeAll: boolean }) {
+  const { trashSpamIds } = o.includeAll ? { trashSpamIds: [] } : await client.getMailboxLayout();
+  if (!trashSpamIds.length) return queryEmails(client, o);
+  const own = o.filter.operator === 'AND' ? o.filter.conditions : Object.keys(o.filter).length ? [o.filter] : [];
+  const outside = notInAnyMailbox(trashSpamIds);
+  const page = await queryEmails(client, { ...o, filter: own.length ? { operator: 'AND', conditions: [...own, outside] } : outside });
+  const notes = page.total === 0 ? await client.hiddenTrashSpamNote(o.filter, trashSpamIds) : undefined;
+  return notes ? { ...page, notes } : page;
 }
 
 /** Page through a filter in chunks of MAX_LIMIT until maxEmails or the end. */
@@ -95,7 +109,7 @@ function pathOf(id: string, byId: Map<string, any>): string {
 
 // ---------- search filter ----------
 
-const FILTER_PROPS = {
+export const FILTER_PROPS: Record<string, any> = {
   query: { type: 'string', description: 'Free text (subject, body, addresses).' },
   from: { type: 'string', description: 'Sender contains this text.' },
   to: { type: 'string', description: 'To header contains this text (substring, so "@example.com" matches a domain).' },
@@ -222,11 +236,12 @@ export const tools: ForkTool[] = [
   {
     def: {
       name: 'list_emails',
-      description: 'List emails, newest first, optionally scoped to one mailbox. Returns { total, position, items }. Every item carries mailboxIds by default; pass fields to choose Email properties. Page with position. limit caps at 500. Read-only.',
+      description: 'List emails, newest first, optionally scoped to one mailbox. Returns { total, position, items }. Every item carries mailboxIds by default; pass fields to choose Email properties. Page with position. limit caps at 500. ' + TRASH_SPAM_NOTE + ' Read-only.',
       inputSchema: {
         type: 'object',
         properties: {
-          mailboxId: { type: 'string', description: 'Only this mailbox (default: all).' },
+          mailboxId: { type: 'string', description: 'Only this mailbox (default: all except Trash and Spam).' },
+          includeTrashSpam: includeTrashSpamProp,
           ...PAGE_PROPS,
           limit: { type: ['number', 'string'], description: 'Max results (default 20, cap 500).' },
         },
@@ -234,7 +249,8 @@ export const tools: ForkTool[] = [
     },
     write: false,
     async run(args, { client }) {
-      return queryEmails(client, {
+      return queryOutsideTrashSpam(client, {
+        includeAll: Boolean(args.mailboxId) || args.includeTrashSpam === true,
         filter: args.mailboxId ? { inMailbox: String(args.mailboxId) } : {},
         fields: strArray(args, 'fields'),
         limit: num(args.limit, 20),
@@ -246,12 +262,13 @@ export const tools: ForkTool[] = [
   {
     def: {
       name: 'advanced_search',
-      description: 'Search emails with any mix of filters (all ANDed): free text, from/to/cc/bcc/subject/body substrings, toDomain, header presence or value, size, attachment, unread, pinned, date range, and mailbox scoping (mailboxId, requiredMailboxIds intersection, excludeMailboxIds, includeChildren to expand mailboxId and excludeMailboxIds to their descendants). Returns { total, position, items }. Read-only. cc/bcc/body/minSize/maxSize/header are RFC 8621 filter fields, not yet confirmed against live Fastmail.',
-      inputSchema: { type: 'object', properties: { ...FILTER_PROPS, ...PAGE_PROPS } },
+      description: 'Search emails with any mix of filters (all ANDed): free text, from/to/cc/bcc/subject/body substrings, toDomain, header presence or value, size, attachment, unread, pinned, date range, and mailbox scoping (mailboxId, requiredMailboxIds intersection, excludeMailboxIds, includeChildren to expand mailboxId and excludeMailboxIds to their descendants). Returns { total, position, items }. ' + TRASH_SPAM_NOTE + ' Read-only. cc/bcc/body/minSize/maxSize/header are RFC 8621 filter fields, not yet confirmed against live Fastmail.',
+      inputSchema: { type: 'object', properties: { ...FILTER_PROPS, includeTrashSpam: includeTrashSpamProp, ...PAGE_PROPS } },
     },
     write: false,
     async run(args, { client }) {
-      return queryEmails(client, {
+      return queryOutsideTrashSpam(client, {
+        includeAll: Boolean(args.mailboxId || args.requiredMailboxIds?.length) || args.includeTrashSpam === true,
         filter: await buildSearchFilter(client, args),
         fields: strArray(args, 'fields'),
         limit: num(args.limit, 50),
@@ -343,7 +360,7 @@ export const tools: ForkTool[] = [
   {
     def: {
       name: 'find_duplicates',
-      description: 'Find duplicate emails among those matching the same filters as advanced_search, scanning up to maxEmails (default 2000). Groups by Message-ID header; when missing, by subject+from+sentAt. Returns only groups with 2+ members: [{ key, count, emails: [{ id, mailboxIds, receivedAt, size }] }]. Read-only; pair with a move/trash tool to act on the result.',
+      description: 'Find duplicate emails among those matching the same filters as advanced_search, scanning up to maxEmails (default 2000), Trash and Spam included. Groups by Message-ID header; when missing, by subject+from+sentAt. Returns only groups with 2+ members: [{ key, count, emails: [{ id, mailboxIds, receivedAt, size }] }]. Read-only; pair with a move/trash tool to act on the result.',
       inputSchema: {
         type: 'object',
         properties: { ...FILTER_PROPS, maxEmails: { type: 'number', description: 'Scan cap (default 2000).' } },

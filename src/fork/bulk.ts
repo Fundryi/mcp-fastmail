@@ -29,7 +29,7 @@ const filterProperties: Record<string, any> = {
   hasAttachment: { type: 'boolean' }, isUnread: { type: 'boolean' }, isPinned: { type: 'boolean' },
   before: { type: 'string' }, after: { type: 'string' },
   mailboxIds: { ...stringArray, description: 'Require membership in ALL listed mailboxes.' },
-  excludeMailboxIds: { ...stringArray, description: 'Uses upstream advanced_search inMailboxOtherThan semantics.' },
+  excludeMailboxIds: { ...stringArray, description: 'Leave out mail that is in ANY listed mailbox.' },
 };
 
 function booleanArg(args: Record<string, any>, key: string, fallback = false): boolean {
@@ -202,7 +202,7 @@ const bulkDefinitions = [
 export const tools: ForkTool[] = bulkDefinitions.map(definition => ({
   def: {
     name: definition.name,
-    description: definition.description + ' Select exactly one of emailIds, mailboxId (whole folder), or filter (empty means all mail). '
+    description: definition.description + ' Select exactly one of emailIds, mailboxId (whole folder), or filter (empty means all mail; Trash and Spam count too unless excluded). '
       + 'Queries use pages of 500; maxEmails defaults to 1000 and larger selections refuse until raised. '
       + 'dryRun returns count, first 200 emailIds and action without writes or logging. Above FASTMAIL_BULK_CONFIRM_THRESHOLD (default 100), require confirm:true. '
       + 'Returns operationId, requested/updated counts, per-id notUpdated, action and storedSample (mailboxIds/keywords of up to 20 emails read back from the server); auditLogError if file logging failed. '
@@ -221,6 +221,7 @@ export const tools: ForkTool[] = bulkDefinitions.map(definition => ({
     },
   },
   write: true,
+  confirmAction: (args) => (definition.name === 'bulk_delete' && args.dryRun !== true ? 'delete these emails' : undefined),
   async run(args, { client }) {
     const dryRun = booleanArg(args, 'dryRun');
     const confirm = booleanArg(args, 'confirm');

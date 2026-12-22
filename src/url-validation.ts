@@ -58,6 +58,11 @@ export function validateFastmailUrl(input: string, fieldName: string, allowUnsaf
       `Set FASTMAIL_ALLOW_UNSAFE_BASE_URL=true to opt in for self-hosted JMAP servers.`,
     );
   }
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      `${fieldName} must not embed credentials in the URL; use FASTMAIL_API_TOKEN for authentication.`,
+    );
+  }
   return parsed;
 }
 

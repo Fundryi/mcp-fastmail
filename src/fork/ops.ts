@@ -1,9 +1,11 @@
 // Operational tools: unsubscribe, spam training, .eml import, emptying
 // Trash/Junk, change sync and attachment listing.
-import { readFile } from 'fs/promises';
-import { JmapClient, buildEmailQueryFilter } from '../jmap-client.js';
+import { JmapClient } from '../jmap-client.js';
+import { coerceStrictBool } from '../coerce.js';
 import { ForkTool, JmapError, RefusedError, assertSet, jmap, jmapBatch, requireConfirm, requireString, requireStringArray } from './core.js';
 import { byPath } from './core.js';
+import { FILTER_PROPS, buildSearchFilter } from './emails.js';
+import { downloadDir } from './sending.js';
 
 const MAIL = ['mail'];
 const CORE_CAP = 'urn:ietf:params:jmap:core';
@@ -171,8 +173,8 @@ const importEmail: ForkTool = {
     const localPath = requireString(args, 'localPath');
     const mailboxId = await resolveMailboxId(client, args);
     if (!mailboxId) throw new RefusedError('mailboxId or path is required');
-    const canonical = await JmapClient.validateReadPath(localPath, args.downloadDir ?? process.env.FASTMAIL_DOWNLOAD_DIR);
-    const buffer = await readFile(canonical);
+    const canonical = await JmapClient.validateReadPath(localPath, downloadDir());
+    const buffer = await JmapClient.readConfinedFile(canonical, downloadDir());
     const { blobId } = await client.uploadBlob(buffer, 'message/rfc822');
     const email: Record<string, unknown> = {
       blobId,
@@ -351,12 +353,16 @@ const listAttachments: ForkTool = {
     },
   },
   async run(args, { client }) {
-    const filters = { ...(args.filter && typeof args.filter === 'object' ? args.filter : {}), hasAttachment: true };
+    const filters: Record<string, any> = { ...(args.filter && typeof args.filter === 'object' ? args.filter : {}), hasAttachment: true };
+    for (const [key, value] of Object.entries(filters)) {
+      if (!Object.hasOwn(FILTER_PROPS, key)) throw new RefusedError(`Unknown filter field: ${key}`, { allowed: Object.keys(FILTER_PROPS) });
+      if (FILTER_PROPS[key].type === 'boolean') filters[key] = coerceStrictBool(value, `filter.${key}`);
+    }
     const mailboxId = await resolveMailboxId(client, args);
     if (mailboxId) filters.mailboxId = mailboxId;
     const limit = Math.min(500, Math.max(1, Number(args.limit) || 100));
     const [, g] = await jmapBatch(client, MAIL, [
-      ['Email/query', { filter: buildEmailQueryFilter(filters), sort: [{ property: 'receivedAt', isAscending: false }], limit }],
+      ['Email/query', { filter: await buildSearchFilter(client, filters), sort: [{ property: 'receivedAt', isAscending: false }], limit }],
       ['Email/get', { '#ids': { resultOf: 'c0', name: 'Email/query', path: '/ids' }, properties: ['id', 'subject', 'from', 'receivedAt', 'attachments'] }],
     ]);
     const type = typeof args.type === 'string' ? args.type.toLowerCase() : '';

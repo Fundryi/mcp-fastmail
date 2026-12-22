@@ -170,7 +170,7 @@ describe('agent texts match the server', () => {
     }
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
     assert.ok(!pkg.files || pkg.files.includes('skills'), 'package.json files must include skills');
-    for (const ignore of ['.dxtignore', '.npmignore'].map((f) => join(ROOT, f)).filter(existsSync)) {
+    for (const ignore of ['.mcpbignore', '.npmignore'].map((f) => join(ROOT, f)).filter(existsSync)) {
       const hit = readFileSync(ignore, 'utf8').split(/\r?\n/).find((l) => /^\/?skills\b/.test(l.trim()));
       assert.equal(hit, undefined, `${relative(ROOT, ignore)} leaves out skills/`);
     }

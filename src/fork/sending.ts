@@ -3,12 +3,18 @@
 // upstream `send_email` and `reply_email` (every upstream arg kept).
 import type { JmapClient } from '../jmap-client.js';
 import { coerceStringArray } from '../coerce.js';
-import { ForkTool, RefusedError, assertSet, jmap, jmapBatch, requireString } from './core.js';
+import { shouldSendReply } from '../reply.js';
+import { appendTextSignature, autoSignatureEnabled } from '../signature.js';
+import { ForkTool, RefusedError, assertSet, jmap, jmapBatch, methodResult, requireString, using } from './core.js';
 
 const SEND = ['mail', 'submission'];
+const CLEANUP = 'An error with sent: true means the mail went out and only its move to Sent failed: never send it again.';
+const signatureNote = () => (autoSignatureEnabled()
+  ? 'Automatic signatures are enabled (FASTMAIL_AUTO_SIGNATURE): the configured signature of the identity is added, so leave out a sign-off.'
+  : 'Automatic signatures are disabled (FASTMAIL_AUTO_SIGNATURE).');
 const UNCONFIRMED = 'Scheduling relies on the submission capability being visible in the session; when it is not, the send is attempted and the server decides.';
 
-function downloadDir(): string | undefined {
+export function downloadDir(): string | undefined {
   for (const k of ['FASTMAIL_DOWNLOAD_DIR', 'USER_CONFIG_FASTMAIL_DOWNLOAD_DIR', 'USER_CONFIG_fastmail_download_dir', 'fastmail_download_dir']) {
     const v = process.env[k];
     if (v && v.trim() && !/\$\{[^}]+\}/.test(v)) return v.trim();
@@ -23,16 +29,25 @@ function matches(identityEmail: string, address: string): boolean {
   return id.startsWith('*@') && /^[^\s@,;"]+@[^\s@,;"]+$/.test(addr) && addr.endsWith(id.slice(1));
 }
 
+/** Exact identity first, then a `*@domain` catch-all identity for that address. */
+function byAddress(identities: any[], address: string): any {
+  return identities.find((i) => String(i.email).toLowerCase() === address.toLowerCase())
+    ?? identities.find((i) => matches(String(i.email), address));
+}
+
+interface SendIdentity { id?: string; email: string; name?: string }
+
 /**
  * Pick the sending identity. Explicit id wins, then `fromEmail`, then the
  * first identity that appears in `matchAddresses` (reply-as-alias), then the
  * account default. Returns `{ id, email }` where email is the address to put
  * in From (the caller's address when the identity is a `*@domain` wildcard).
+ * An owned Masked Email address has no identity until it first sends: no `id`.
  */
 export async function pickIdentity(
   client: JmapClient,
   opts: { identityId?: string; fromEmail?: string; matchAddresses?: string[] }
-): Promise<{ id: string; email: string; name?: string }> {
+): Promise<SendIdentity> {
   const identities = await client.getIdentities();
   if (!identities?.length) throw new RefusedError('No sending identities on this account');
   const available = identities.map((i: any) => i.email);
@@ -42,21 +57,29 @@ export async function pickIdentity(
     picked = identities.find((i: any) => i.id === opts.identityId);
     if (!picked) throw new RefusedError(`Unknown identityId "${opts.identityId}"`, { available: identities.map((i: any) => ({ id: i.id, email: i.email })) });
   } else if (opts.fromEmail) {
-    picked = identities.find((i: any) => matches(i.email, opts.fromEmail!));
-    if (!picked) throw new RefusedError(`No sending identity matches "${opts.fromEmail}". Available: ${available.join(', ')}`, { available });
+    picked = byAddress(identities, opts.fromEmail);
+    if (!picked) {
+      try {
+        return { email: (await client.resolveSender(opts.fromEmail)).from.email };
+      } catch (e) {
+        throw new RefusedError(`No sending identity or owned Masked Email matches "${opts.fromEmail}". Available identities: ${available.join(', ')}`,
+          { available, reason: e instanceof Error ? e.message : String(e) });
+      }
+    }
   } else if (opts.matchAddresses?.length) {
     // Address order matters: To before Cc, so the identity the mail was addressed to wins.
-    // Exact identity first, then a `*@domain` catch-all identity for that address.
     for (const addr of opts.matchAddresses) {
-      picked = identities.find((i: any) => String(i.email).toLowerCase() === addr.toLowerCase())
-        ?? identities.find((i: any) => matches(String(i.email), addr));
+      picked = byAddress(identities, addr);
       if (picked) { matched = addr; break; }
     }
   }
   picked ??= await client.getDefaultIdentity();
   const wanted = opts.fromEmail ?? matched;
-  const email = wanted && String(picked.email).startsWith('*@') ? wanted : picked.email;
-  return { id: picked.id, email, name: picked.name };
+  if (!String(picked.email).startsWith('*@')) return { id: picked.id, email: picked.email, name: picked.name };
+  if (!wanted || !matches(picked.email, wanted)) {
+    throw new RefusedError(`Identity ${picked.email} is a catch-all: pass a fromEmail address in that domain`, { identityId: picked.id, email: picked.email });
+  }
+  return { id: picked.id, email: wanted, name: picked.name };
 }
 
 function identityArgs(args: Record<string, any>) {
@@ -80,44 +103,50 @@ async function assertCanSchedule(client: JmapClient): Promise<void> {
   if (!cap.maxDelayedSend || !hasFuture) throw new RefusedError('Scheduled Send not available on this plan', { maxDelayedSend: cap.maxDelayedSend ?? 0, submissionExtensions: ext });
 }
 
+type Message = Parameters<JmapClient['createDraft']>[0] & { to: string[] };
+
 /**
- * Submit an already-created draft. On success the email loses $draft, gains
- * $seen, leaves `fromMailboxId` and lands in Sent. A `sendAt` becomes SMTP
- * FUTURERELEASE (`holduntil`) on the envelope; the server itself parks the
- * held copy in its Scheduled folder and reports `sendAt` back on the submission.
+ * Create the message in `fromMailboxId` and submit it. Everything that can
+ * refuse runs first, so a refused send leaves no draft and no new Masked Email
+ * identity behind. On success the email loses $draft, gains $seen, leaves
+ * `fromMailboxId` and lands in Sent. A `sendAt` becomes SMTP FUTURERELEASE
+ * (`holduntil`) on the envelope; the server itself parks the held copy in its
+ * Scheduled folder and reports `sendAt` back on the submission.
  */
-async function submit(
-  client: JmapClient,
-  emailId: string,
-  identity: { id: string; email: string },
-  rcpt: string[],
-  fromMailboxId: string,
-  sendAt?: string
-) {
+async function deliver(client: JmapClient, sender: SendIdentity, message: Message, fromMailboxId: string, sendAt?: string) {
   if (sendAt) await assertCanSchedule(client);
   const sent = (await client.getMailboxes()).find((m: any) => m.role === 'sent');
   if (!sent) throw new RefusedError('No mailbox with role "sent" on this account');
-  const result = await jmap(client, SEND, 'EmailSubmission/set', {
+  const attachments = message.attachments?.length ? await client.resolveAttachments(message.attachments, downloadDir()) : undefined;
+  const identity = { ...sender, id: sender.id ?? await client.createMaskedSendingIdentity(sender.email) };
+  const emailId = await client.createDraft({ ...message, attachments, from: identity.email, identityId: identity.id, mailboxId: fromMailboxId });
+  const { accountId } = await client.getSession();
+  const response = await client.makeRequest({ using: using(...SEND), methodCalls: [['EmailSubmission/set', {
+    accountId,
     create: {
-      sub: {
+      submission: {
         emailId,
         identityId: identity.id,
         envelope: {
           mailFrom: { email: identity.email, ...(sendAt && { parameters: { holduntil: sendAt } }) },
-          rcptTo: rcpt.map((email) => ({ email })),
+          rcptTo: [...message.to, ...(message.cc ?? []), ...(message.bcc ?? [])].map((email) => ({ email })),
         },
       },
     },
     onSuccessUpdateEmail: {
-      '#sub': {
+      '#submission': {
         'keywords/$draft': null,
         'keywords/$seen': true,
         [`mailboxIds/${fromMailboxId}`]: null,
         [`mailboxIds/${sent.id}`]: true,
       },
     },
-  });
-  const echo = assertSet(result, 'created', 'sub') ?? {};
+  }, 'submit']] });
+  const echo = assertSet(methodResult(response, 0), 'created', 'submission') ?? {};
+  // A held mail sits in Scheduled until it goes out; the cleanup would pull it out.
+  if (!sendAt) {
+    await client.verifyPostSendCleanup({ emailId, submissionId: echo.id, response, submissionIndex: 0, sentMailboxId: sent.id, fromDraft: true });
+  }
   return { emailId, submissionId: echo.id, identity, sendAt: echo.sendAt ?? sendAt ?? null, undoStatus: echo.undoStatus };
 }
 
@@ -151,7 +180,7 @@ const recipientSchema = (what: string) => ({
 
 const identitySchema = {
   identityId: { type: 'string', description: 'Sending identity id (see list_identities). Wins over fromEmail.' },
-  fromEmail: { type: 'string', description: 'Send as this verified identity address. Refused if no identity matches; the error lists the available ones.' },
+  fromEmail: { type: 'string', description: 'Send as this verified identity address or an owned Masked Email address. Refused if neither matches; the error lists the available identities.' },
   from: { type: 'string', description: 'Alias of fromEmail (upstream name).' },
   sendAt: { type: 'string', description: 'ISO 8601 time to send at instead of now (SMTP FUTURERELEASE). Fastmail parks the mail in its Scheduled folder until then; cancel with cancel_send. Refused when the plan has no Scheduled Send.' },
 };
@@ -165,9 +194,10 @@ function bodyOf(args: Record<string, any>) {
 
 const sendEmail: ForkTool = {
   write: true,
+  confirmAction: () => 'send this email',
   def: {
     name: 'send_email',
-    description: `Send an email now or at sendAt. Picks the From identity by identityId, then fromEmail, then the account default. Returns { emailId, submissionId, identity, sendAt, undoStatus } as stored by the server. Refuses an unknown fromEmail (lists the available identities), a sendAt in the past, and a missing body. ${UNCONFIRMED}`,
+    get description() { return `Send an email now or at sendAt. Picks the From identity by identityId, then fromEmail, then the account default. Returns { emailId, submissionId, identity, sendAt, undoStatus } as stored by the server. Refuses an unknown fromEmail (lists the available identities), a sendAt in the past, and a missing body. ${CLEANUP} ${signatureNote()} ${UNCONFIRMED}`; },
     inputSchema: {
       type: 'object',
       properties: {
@@ -194,23 +224,17 @@ const sendEmail: ForkTool = {
     const identity = await pickIdentity(client, identityArgs(args));
     const sendAt = sendAtOf(args);
     const mailboxId = typeof args.mailboxId === 'string' && args.mailboxId ? args.mailboxId : await draftsId(client);
-    const cc = coerceStringArray(args.cc);
-    const bcc = coerceStringArray(args.bcc);
-    const emailId = await client.createDraft({
+    return deliver(client, identity, {
       to,
-      cc,
-      bcc,
+      cc: coerceStringArray(args.cc),
+      bcc: coerceStringArray(args.bcc),
       replyTo: coerceStringArray(args.replyTo),
-      from: identity.email,
-      mailboxId,
       subject,
       ...bodyOf(args),
       inReplyTo: coerceStringArray(args.inReplyTo),
       references: coerceStringArray(args.references),
       attachments: args.attachments,
-      downloadDir: downloadDir(),
-    });
-    return submit(client, emailId, identity, [...to, ...(cc ?? []), ...(bcc ?? [])], mailboxId, sendAt);
+    }, mailboxId, sendAt);
   },
 };
 
@@ -218,9 +242,10 @@ const addrs = (list: any): string[] => (Array.isArray(list) ? list.map((a: any) 
 
 const replyEmail: ForkTool = {
   write: true,
+  confirmAction: (args) => (shouldSendReply(args.send) ? 'send this reply' : undefined),
   def: {
     name: 'reply_email',
-    description: `Reply to an email with In-Reply-To / References threading and a "Re:" subject. The From identity is the one the original was addressed to (so a mail sent to an alias is answered from that alias), unless identityId or fromEmail says otherwise. replyAll=true adds the original To/Cc minus your own identities. send=false saves a draft instead. Returns the same shape as send_email (or { emailId, draft: true }). ${UNCONFIRMED}`,
+    get description() { return `Reply to an email with In-Reply-To / References threading and a "Re:" subject. The From identity is the one the original was addressed to (so a mail sent to an alias is answered from that alias), unless identityId or fromEmail says otherwise. replyAll=true adds the original To/Cc minus your own identities. send=false saves a draft instead. Returns the same shape as send_email (or { emailId, draft: true }). ${CLEANUP} ${signatureNote()} ${UNCONFIRMED}`; },
     inputSchema: {
       type: 'object',
       properties: {
@@ -241,11 +266,7 @@ const replyEmail: ForkTool = {
   },
   async run(args, { client }) {
     const originalEmailId = requireString(args, 'originalEmailId');
-    const send = typeof args.send === 'string' ? args.send.trim().toLowerCase() : args.send ?? true;
-    if (![true, false, 'true', 'false'].includes(send)) {
-      throw new RefusedError('send must be true or false; nothing was sent or saved', { send: args.send });
-    }
-    const shouldSend = send === true || send === 'true';
+    const shouldSend = shouldSendReply(args.send);
     const original = await client.getEmailById(originalEmailId);
     const messageId = original.messageId?.[0];
     if (!messageId) throw new RefusedError('Original email has no Message-ID; cannot thread a reply');
@@ -264,24 +285,21 @@ const replyEmail: ForkTool = {
     if (!to.length) throw new RefusedError('Could not determine a recipient; pass "to" explicitly');
     const subject = /^Re:/i.test(original.subject || '') ? original.subject : `Re: ${original.subject || ''}`;
     const body = shouldSend ? bodyOf(args) : { textBody: args.textBody, htmlBody: args.htmlBody };
-    const bcc = coerceStringArray(args.bcc);
     const mailboxId = await draftsId(client);
-    const emailId = await client.createDraft({
+    const message = {
       to,
       cc,
-      bcc,
+      bcc: coerceStringArray(args.bcc),
       replyTo: coerceStringArray(args.replyTo),
-      from: identity.email,
-      mailboxId,
       subject,
       ...body,
       inReplyTo: [messageId],
       references: [...(original.references || []), messageId],
       attachments: args.attachments,
-      downloadDir: downloadDir(),
-    });
-    if (!shouldSend) return { emailId, draft: true, identity, subject };
-    return submit(client, emailId, identity, [...to, ...cc, ...(bcc ?? [])], mailboxId, sendAtOf(args));
+    };
+    if (shouldSend) return deliver(client, identity, message, mailboxId, sendAtOf(args));
+    const emailId = await client.createDraft({ ...message, from: identity.email, identityId: identity.id, mailboxId, downloadDir: downloadDir() });
+    return { emailId, draft: true, identity, subject };
   },
 };
 
@@ -298,7 +316,10 @@ function stripHtml(html: string): string {
 /** Plain-text body of a fetched email: text parts joined, else stripped HTML. */
 export function textOf(email: any): string {
   const values = email.bodyValues || {};
-  const join = (parts: any[]) => (parts || []).map((p: any) => values[p.partId]?.value ?? '').filter(Boolean).join('\n');
+  const join = (parts: any[]) => (parts || []).map((p: any) => {
+    const value = values[p.partId]?.value ?? '';
+    return p.type === 'text/html' ? stripHtml(value) : value;
+  }).filter(Boolean).join('\n');
   const text = join(email.textBody);
   if (text) return text;
   return stripHtml(join(email.htmlBody));
@@ -321,9 +342,10 @@ export function forwardBody(original: any, comment?: string): string {
 
 const forwardEmail: ForkTool = {
   write: true,
+  confirmAction: () => 'forward this email',
   def: {
     name: 'forward_email',
-    description: `Forward an email as plain text: your comment, a "Forwarded message" header block, then the original text (HTML-only mail is stripped to text). Attachments are re-attached by blob reference unless includeAttachments=false. Subject gets "Fwd: ". Identity and sendAt as in send_email. Returns the same shape as send_email. ${UNCONFIRMED}`,
+    get description() { return `Forward an email as plain text: your comment, a "Forwarded message" header block, then the original text (HTML-only mail is stripped to text). Attachments are re-attached by blob reference unless includeAttachments=false. Subject gets "Fwd: ". Identity and sendAt as in send_email. Returns the same shape as send_email. ${CLEANUP} ${signatureNote()} A forward carries the signature under your comment; without a comment it is unsigned. ${UNCONFIRMED}`; },
     inputSchema: {
       type: 'object',
       properties: {
@@ -351,20 +373,17 @@ const forwardEmail: ForkTool = {
       : [];
     const subject = /^Fwd?:/i.test(original.subject || '') ? original.subject : `Fwd: ${original.subject || ''}`;
     const mailboxId = await draftsId(client);
-    const cc = coerceStringArray(args.cc);
-    const bcc = coerceStringArray(args.bcc);
-    const draftId = await client.createDraft({
+    const comment = typeof args.comment === 'string' ? args.comment : '';
+    const { signature } = await client.resolveSender(identity.email, identity.id);
+    return deliver(client, identity, {
       to,
-      cc,
-      bcc,
-      from: identity.email,
-      mailboxId,
+      cc: coerceStringArray(args.cc),
+      bcc: coerceStringArray(args.bcc),
       subject,
-      textBody: forwardBody(original, typeof args.comment === 'string' ? args.comment : undefined),
-      attachments: attachments.length ? attachments : undefined,
-      downloadDir: downloadDir(),
-    });
-    return submit(client, draftId, identity, [...to, ...(cc ?? []), ...(bcc ?? [])], mailboxId, sendAt);
+      textBody: forwardBody(original, appendTextSignature(comment, signature?.textSignature)),
+      alreadySigned: true,
+      attachments,
+    }, mailboxId, sendAt);
   },
 };
 

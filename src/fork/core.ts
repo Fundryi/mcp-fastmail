@@ -17,6 +17,8 @@ export interface ForkTool {
   def: ToolDef;
   /** true when the tool changes server state. Blocked by FASTMAIL_READ_ONLY. */
   write: boolean;
+  /** What this call does when FASTMAIL_REQUIRE_CONFIRM must gate it; undefined when it needs no gate. */
+  confirmAction?(args: Record<string, any>): string | undefined;
   run(args: Record<string, any>, ctx: Ctx): Promise<unknown>;
 }
 
@@ -67,15 +69,18 @@ export async function jmapBatch(client: JmapClient, caps: string[], calls: Metho
     tag ?? `c${i}`,
   ]);
   const response = await client.makeRequest({ using: using(...caps), methodCalls });
-  return calls.map((_, i) => {
-    const entry = response.methodResponses[i];
-    if (!Array.isArray(entry) || entry.length < 2) {
-      throw new JmapError('malformedResponse', `response ${i} is malformed`);
-    }
-    const [tag, result] = entry;
-    if (tag === 'error') throw new JmapError(result?.type ?? 'unknown', result?.description, result);
-    return result;
-  });
+  return calls.map((_, i) => methodResult(response, i));
+}
+
+/** Result of the method call at `i`. A method-level error throws JmapError. */
+export function methodResult(response: { methodResponses: any[] }, i: number): any {
+  const entry = response.methodResponses[i];
+  if (!Array.isArray(entry) || entry.length < 2) {
+    throw new JmapError('malformedResponse', `response ${i} is malformed`);
+  }
+  const [tag, result] = entry;
+  if (tag === 'error') throw new JmapError(result?.type ?? 'unknown', result?.description, result);
+  return result;
 }
 
 /** One JMAP method. Returns its result. */

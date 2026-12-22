@@ -88,6 +88,7 @@ describe('WebDAVFilesClient.uploadBuffer', () => {
     assert.equal(call.url, 'https://files.example.com/dav/sub%20dir/r%C3%A4port.pdf');
     assert.equal(call.headers['If-None-Match'], '*');
     assert.equal(call.headers['Content-Type'], 'application/pdf');
+    assert.equal(typeof call.fetch, 'function', 'must route uploads through noRedirectFetch');
     assert.ok(call.headers['authorization'] || call.headers['Authorization'], 'must send Basic auth header');
     assert.deepEqual(result, { savedPath: 'sub dir/räport.pdf', host: 'files.example.com', bytes: 4, contentType: 'application/pdf' });
   });
@@ -121,6 +122,31 @@ describe('WebDAVFilesClient.uploadBuffer', () => {
     await assert.rejects(() => client.uploadBuffer(Buffer.from('x'), 'a.txt'), /already exists.*overwrite/s);
     assert.equal(dav.createObject.mock.calls.length, 0);
   });
+
+  it('treats 207 Multi-Status from the existence probe as present', async () => {
+    const { client, dav } = makeClient();
+    dav.davRequest.mock.mockImplementation(async ({ init }: any) =>
+      [{ status: init.method === 'PROPFIND' ? 207 : 201 }]);
+    await assert.rejects(() => client.uploadBuffer(Buffer.from('x'), 'a.txt'), /already exists.*overwrite/s);
+    assert.equal(dav.createObject.mock.calls.length, 0);
+  });
+
+  for (const status of [401, 403, 500]) {
+    it(`reports a status-specific probe error for HTTP ${status} instead of already-exists`, async () => {
+      const { client, dav } = makeClient();
+      dav.davRequest.mock.mockImplementation(async ({ init }: any) =>
+        [{ status: init.method === 'PROPFIND' ? status : 201 }]);
+      await assert.rejects(
+        () => client.uploadBuffer(Buffer.from('x'), 'a.txt'),
+        (err: Error) => {
+          assert.match(err.message, new RegExp(`HTTP ${status}`));
+          assert.doesNotMatch(err.message, /already exists/i);
+          return true;
+        },
+      );
+      assert.equal(dav.createObject.mock.calls.length, 0);
+    });
+  }
 
   it('overwrite: true skips the existence pre-check entirely', async () => {
     const { client, callsBy } = makeClient();

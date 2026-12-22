@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { ServerExtension } from '@modelcontextprotocol/server';
 import type { SkillCatalog } from '@modelcontextprotocol/server/ext/skills';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 
@@ -17,8 +17,4 @@ async function loadCatalog(): Promise<SkillCatalog | null> {
 
 const catalog = await loadCatalog();
 
-export function attachSkills(mcp: McpServer): void {
-  if (!catalog) return;
-  catalog.attach(mcp);
-  mcp.server.registerCapabilities({ resources: { listChanged: false } });
-}
+export const skillExtensions: ServerExtension[] = catalog ? [catalog] : [];

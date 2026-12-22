@@ -3,7 +3,7 @@
 // ascending, excludeDrafts all keep working).
 import { JmapClient } from '../jmap-client.js';
 import { ForkTool, RefusedError, byPath, jmap, requireString } from './core.js';
-import { buildSearchFilter, queryEmails } from './emails.js';
+import { TRASH_SPAM_NOTE, buildSearchFilter, includeTrashSpamProp, queryOutsideTrashSpam } from './emails.js';
 
 const MAIL = ['mail'];
 const CONTACTS = ['urn:ietf:params:jmap:contacts'];
@@ -117,7 +117,7 @@ export const tools: ForkTool[] = [
     write: false,
     def: {
       name: 'search_emails',
-      description: 'Search mail with a Gmail-style query string. Operators (case-insensitive, values may be quoted: subject:"steam guard"): from:, to:, cc:, bcc:, subject:, body:, has:attachment, is:unread, is:read, is:flagged (alias is:starred), is:unflagged, in:<folder path, mailbox id, or inbox|trash|spam|junk|sent|drafts|archive>, -in:<same> to exclude, after:YYYY-MM-DD, before:YYYY-MM-DD, newer_than:7d|2w|1m|1y, older_than:..., larger:10M|500k|1000, smaller:..., header:Name=value or header:Name, domain:example.com (recipient domain). Remaining words are free text over subject, body and addresses. in: includes child folders unless includeChildren is false. Returns {total, position, items, parsed}; parsed shows how the string was read. Refuses an unknown operator (a bare word with a colon, such as a URL, must be quoted), a malformed date, size or duration, and an unresolvable in: folder.',
+      description: 'Search mail with a Gmail-style query string. Operators (case-insensitive, values may be quoted: subject:"steam guard"): from:, to:, cc:, bcc:, subject:, body:, has:attachment, is:unread, is:read, is:flagged (alias is:starred), is:unflagged, in:<folder path, mailbox id, or inbox|trash|spam|junk|sent|drafts|archive>, -in:<same> to exclude, after:YYYY-MM-DD, before:YYYY-MM-DD, newer_than:7d|2w|1m|1y, older_than:..., larger:10M|500k|1000, smaller:..., header:Name=value or header:Name, domain:example.com (recipient domain). Remaining words are free text over subject, body and addresses. in: includes child folders unless includeChildren is false. ' + TRASH_SPAM_NOTE + ' Returns {total, position, items, parsed}; parsed shows how the string was read. Refuses an unknown operator (a bare word with a colon, such as a URL, must be quoted), a malformed date, size or duration, and an unresolvable in: folder.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -125,6 +125,7 @@ export const tools: ForkTool[] = [
           limit: { type: ['number', 'string'], description: 'Max results (default 20, cap 500).', default: 20 },
           position: { type: 'number', description: 'Offset for paging (default 0).' },
           ascending: { type: 'boolean', description: 'Oldest first (default newest first).' },
+          includeTrashSpam: includeTrashSpamProp,
           excludeDrafts: { type: 'boolean', description: 'Omit drafts ($draft keyword). Default false.' },
           includeChildren: { type: 'boolean', description: 'Expand in: and -in: to child folders. Default true.' },
           fields: { type: 'array', items: { type: 'string' }, description: 'Email properties to return (default: id, threadId, mailboxIds, keywords, from, to, subject, receivedAt, preview, hasAttachment, size).' },
@@ -143,7 +144,8 @@ export const tools: ForkTool[] = [
         filter = { operator: 'AND', conditions: [...conditions, { notKeyword: '$draft' }] };
       }
       const limit = Number(args.limit);
-      const page = await queryEmails(client, {
+      const page = await queryOutsideTrashSpam(client, {
+        includeAll: Boolean(parsed.in) || args.includeTrashSpam === true,
         filter,
         fields: Array.isArray(args.fields) ? args.fields : undefined,
         limit: Number.isFinite(limit) ? limit : 20,

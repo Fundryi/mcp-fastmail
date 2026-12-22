@@ -1,8 +1,11 @@
 // Registry for fork-only tools. index.ts calls three functions from here and
 // nothing else, so upstream merges stay a merge.
 import { ProtocolErrorCode as ErrorCode, ProtocolError as McpError } from '@modelcontextprotocol/server';
-import type { JmapClient } from '../jmap-client.js';
-import { redactBearerTokens } from '../coerce.js';
+import { PostSendCleanupError, type JmapClient } from '../jmap-client.js';
+import { coerceStrictBool, redactBearerTokens } from '../coerce.js';
+import { confirmationRequired, requireConfirmation } from '../confirm.js';
+import { formatPostSendCleanupWarning } from '../error-format.js';
+import { TOOL_ANNOTATIONS, applyToolPolicy } from '../tool-policy.js';
 import { ForkTool, JmapError, RefusedError, ToolDef, isReadOnly, text } from './core.js';
 import { tools as mailboxes } from './mailboxes.js';
 import { tools as emails } from './emails.js';
@@ -36,13 +39,18 @@ const UPSTREAM_WRITE = new Set([
 
 /**
  * Fork definitions first; an upstream tool with the same name is replaced.
- * Each tool gets readOnlyHint from the same flag FASTMAIL_READ_ONLY uses, so
- * hosts can tell reads from writes. A definition with its own annotations
- * (the official passthrough) keeps them.
+ * A tool upstream classifies gets upstream's annotations and confirm property;
+ * any other gets readOnlyHint from the flag FASTMAIL_READ_ONLY uses. A
+ * definition with its own annotations (the official passthrough) keeps them.
  */
 export async function mergeForkTools(upstream: ToolDef[]): Promise<ToolDef[]> {
   const all = await allTools();
-  const hint = (def: ToolDef, write: boolean): ToolDef => (def.annotations ? def : { ...def, annotations: { readOnlyHint: !write } });
+  const confirmRequired = confirmationRequired();
+  const hint = (def: ToolDef, write: boolean): ToolDef => {
+    if (def.annotations) return def;
+    if (Object.hasOwn(TOOL_ANNOTATIONS, def.name)) return applyToolPolicy(def, confirmRequired);
+    return { ...def, annotations: { readOnlyHint: !write } };
+  };
   return [
     ...all.map((t) => hint(t.def, t.write)),
     ...upstream.filter((t) => !byName.has(t.name)).map((t) => hint(t, UPSTREAM_WRITE.has(t.name))),
@@ -56,7 +64,10 @@ export async function runForkTool(name: string, args: unknown, client: JmapClien
   if (!tool) return undefined;
   guardReadOnly(name, tool.write);
   try {
-    const out: any = await tool.run(coerceArgs(tool.def, (args ?? {}) as Record<string, any>), { client });
+    const input = coerceArgs(tool.def, (args ?? {}) as Record<string, any>);
+    const action = tool.confirmAction?.(input);
+    if (action) requireConfirmation(input.confirm, action);
+    const out: any = await tool.run(input, { client });
     // A passthrough tool already returns a CallToolResult; hand it through unchanged.
     return out && Array.isArray(out.content) ? out : text(out);
   } catch (e) {
@@ -78,6 +89,9 @@ export function toMcpError(e: unknown): McpError {
   if (e instanceof McpError) return e;
   if (e instanceof JmapError) {
     return new McpError(ErrorCode.InternalError, e.message, { jmap: { type: e.type, description: e.description, detail: e.detail } });
+  }
+  if (e instanceof PostSendCleanupError) {
+    return new McpError(ErrorCode.InternalError, formatPostSendCleanupWarning(e.message), { sent: true, submissionId: e.submissionId, emailId: e.emailId });
   }
   if (e instanceof RefusedError) {
     return new McpError(ErrorCode.InvalidRequest, e.message, e.detail as any);
@@ -111,13 +125,18 @@ function redactStrings(value: unknown): any {
 /**
  * Some clients send every argument as a string ("true", "[\"a\"]", "5").
  * Convert those by the declared schema type so tools can trust their input.
+ * An unclear boolean is refused: read as false it would silently change the call.
  */
 export function coerceArgs(def: ToolDef, args: Record<string, any>): Record<string, any> {
   const props = (def.inputSchema as any)?.properties ?? {};
   const out: Record<string, any> = { ...args };
   for (const [key, raw] of Object.entries(args)) {
-    if (typeof raw !== 'string') continue;
     const types = [props[key]?.type].flat().filter(Boolean) as string[];
+    if (types.length === 1 && types[0] === 'boolean') {
+      out[key] = coerceStrictBool(raw, key);
+      continue;
+    }
+    if (typeof raw !== 'string') continue;
     if (types.includes('string') || types.length === 0) continue;
     const v = raw.trim();
     if (types.includes('boolean') && /^(true|false)$/i.test(v)) out[key] = v.toLowerCase() === 'true';
