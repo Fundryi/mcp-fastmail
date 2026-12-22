@@ -148,6 +148,18 @@ describe('reply_email', () => {
     assert.equal(out.draft, true);
     assert.equal(find(calls, 'EmailSubmission/set'), undefined);
   });
+  it('never sends on an unclear send value', async () => {
+    for (const send of ['no', '0', 'off', '', 0]) {
+      const { client, calls } = makeClient({ email: ORIGINAL });
+      await assert.rejects(tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'x', send }, { client }), RefusedError);
+      assert.equal(find(calls, 'Email/set'), undefined);
+      assert.equal(find(calls, 'EmailSubmission/set'), undefined);
+    }
+    const { client, calls } = makeClient({ email: ORIGINAL });
+    const out: any = await tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'x', send: 'False' }, { client });
+    assert.equal(out.draft, true);
+    assert.equal(find(calls, 'EmailSubmission/set'), undefined);
+  });
   it('refuses an original without Message-ID', async () => {
     const { client } = makeClient({ email: { ...ORIGINAL, messageId: undefined } });
     await assert.rejects(tool('reply_email').run({ originalEmailId: 'em-1', textBody: 'x' }, { client }), RefusedError);

@@ -2,7 +2,7 @@
 // list and cancel pending submissions, snooze and unsnooze. Overrides
 // upstream `send_email` and `reply_email` (every upstream arg kept).
 import type { JmapClient } from '../jmap-client.js';
-import { coerceBool, coerceStringArray } from '../coerce.js';
+import { coerceStringArray } from '../coerce.js';
 import { ForkTool, RefusedError, assertSet, jmap, jmapBatch, requireString } from './core.js';
 
 const SEND = ['mail', 'submission'];
@@ -232,7 +232,7 @@ const replyEmail: ForkTool = {
         replyAll: { type: 'boolean', description: 'Also reply to every original To/Cc address (default false).' },
         textBody: { type: 'string' },
         htmlBody: { type: 'string' },
-        send: { type: ['boolean', 'string'], description: 'Send now (default true); false saves a draft.' },
+        send: { type: ['boolean', 'string'], description: 'Send now (default true); false saves a draft. Any other value is refused.' },
         attachments: attachmentsSchema,
         ...identitySchema,
       },
@@ -241,7 +241,11 @@ const replyEmail: ForkTool = {
   },
   async run(args, { client }) {
     const originalEmailId = requireString(args, 'originalEmailId');
-    const shouldSend = coerceBool(args.send) ?? true;
+    const send = typeof args.send === 'string' ? args.send.trim().toLowerCase() : args.send ?? true;
+    if (![true, false, 'true', 'false'].includes(send)) {
+      throw new RefusedError('send must be true or false; nothing was sent or saved', { send: args.send });
+    }
+    const shouldSend = send === true || send === 'true';
     const original = await client.getEmailById(originalEmailId);
     const messageId = original.messageId?.[0];
     if (!messageId) throw new RefusedError('Original email has no Message-ID; cannot thread a reply');

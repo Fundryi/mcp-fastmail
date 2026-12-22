@@ -783,7 +783,7 @@ A fork tool with the same name as an upstream tool replaces the upstream definit
   - `replyAll` (boolean) Also reply to every original To/Cc address (default false).
   - `textBody` (string)
   - `htmlBody` (string)
-  - `send` (boolean | string) Send now (default true); false saves a draft.
+  - `send` (boolean | string) Send now (default true); false saves a draft. Any other value is refused.
   - `attachments` (array) Files to attach. Each entry uses EXACTLY ONE source: localPath (inside FASTMAIL_DOWNLOAD_DIR), emailId + attachmentId (re-use an existing attachment, no bytes copied), blobId, or content (standard base64, with name; only when the file is not on this server's disk). Optional name/type override.
   - `identityId` (string) Sending identity id (see list_identities). Wins over fromEmail.
   - `fromEmail` (string) Send as this verified identity address. Refused if no identity matches; the error lists the available ones.
